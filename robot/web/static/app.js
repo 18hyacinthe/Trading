@@ -233,7 +233,7 @@ $("r-bouton").addEventListener("click", async () => {
       "Il ne fera plus aucune analyse ni aucun nouvel ordre, et un passage en cours sera interrompu.\nLes positions ouvertes gardent leurs stops et objectifs chez Alpaca.", "Arrêter", true);
   } else {
     ok = await confirmer("Démarrer le robot ?",
-      `Chaque jour de bourse, environ une heure avant la clôture de New York, il analysera tes ${n} tickers, placera les ordres avec stop et objectif, et prendra ses profits tout seul (≈ ${fmt(n * 0.22)} $ par jour).\n\n`
+      `Chaque jour de bourse, environ une heure avant la clôture de New York, il analysera tes ${n} tickers, placera les ordres avec stop et objectif, et prendra ses profits tout seul.\n\nCoût : environ ${fmt(n * 0.22)} $ d'API Claude par jour d'analyse (c'est une dépense, pas un gain).\n\n`
       + (r.dry_run ? "Mode actuel : SIMULATION, aucun ordre ne sera envoyé." : "Mode actuel : ORDRES ACTIFS sur le compte test (argent fictif).")
       + "\n\nLe PC doit rester allumé (ou en veille) avec ta session ouverte.", "Démarrer");
   }
