@@ -335,14 +335,21 @@ def _arreter_passages_en_cours() -> int:
 def robot_etat():
     rr = config.charger()
     planif = cache("planificateur", 60, _planificateur_installe)
-    prochain = None
+    prochain, pour = None, None
     try:
-        h = tc.get_clock()
-        prochain = (h.next_close - timedelta(minutes=70)).isoformat()
-    except Exception:
-        pass
+        from robot.robot_du_jour import ETAT, prochain_passage
+
+        maintenant = datetime.now(UTC)
+        jour = maintenant.astimezone(NY).date().isoformat()
+        fait = lambda g: (ETAT / f"dernier_passage_{g}.txt").exists() and (  # noqa: E731
+            ETAT / f"dernier_passage_{g}.txt").read_text().strip() == jour
+        quand, pour = prochain_passage(cache("horloge-brute", 30, tc.get_clock), maintenant, fait("actions"),
+                                       fait("crypto"), any(est_crypto(t) for t in rr.tickers))
+        prochain = quand.isoformat()
+    except Exception as exc:
+        print(f"Calcul du prochain passage impossible : {exc}")
     return {"actif": planif and not rr.arret_urgence, "arret_urgence": rr.arret_urgence,
-            "planificateur": planif, "dry_run": rr.dry_run, "prochain_passage": prochain}
+            "planificateur": planif, "dry_run": rr.dry_run, "prochain_passage": prochain, "prochain_pour": pour}
 
 
 class Commande(BaseModel):

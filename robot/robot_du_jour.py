@@ -16,7 +16,7 @@ import argparse
 import logging
 import msvcrt
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from robot import config, db, journal, marche, progression
@@ -97,6 +97,36 @@ def groupes_a_traiter(clock, maintenant_utc: datetime) -> set[str]:
     elif 19 <= maintenant_utc.hour < 21:
         groupes.add("crypto")
     return groupes
+
+
+def prochain_passage(clock, maintenant_utc: datetime, fait_actions: bool, fait_crypto: bool,
+                     a_crypto: bool) -> tuple[datetime, str]:
+    """Quand le robot travaillera la prochaine fois (même règles que groupes_a_traiter), et pour quoi."""
+    def jour_ny(d):
+        return d.astimezone(NY).date()
+
+    fenetre = timedelta(minutes=75)
+    if clock.is_open and not fait_actions and maintenant_utc < clock.next_close - timedelta(minutes=20):
+        actions = max(maintenant_utc, clock.next_close - fenetre)
+    elif clock.is_open:
+        # déjà fait aujourd'hui : séance suivante (clôture ≈ ouverture + 6 h 30)
+        actions = clock.next_open + timedelta(hours=6, minutes=30) - fenetre
+    else:
+        actions = clock.next_close - fenetre
+    candidats = [(actions, "actions et crypto" if a_crypto else "actions")]
+
+    if a_crypto and not clock.is_open:
+        # jours sans bourse : la crypto passe seule entre 19 h et 21 h UTC
+        jour = maintenant_utc.date()
+        for decalage in range(4):
+            d = jour + timedelta(days=decalage)
+            debut = datetime(d.year, d.month, d.day, 19, tzinfo=UTC)
+            sans_bourse = d < jour_ny(clock.next_open)
+            deja = decalage == 0 and fait_crypto
+            if sans_bourse and not deja and debut + timedelta(hours=2) > maintenant_utc:
+                candidats.append((max(debut, maintenant_utc), "crypto"))
+                break
+    return min(candidats, key=lambda c: c[0])
 
 
 def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = None) -> None:

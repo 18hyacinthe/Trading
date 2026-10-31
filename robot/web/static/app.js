@@ -15,6 +15,18 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const qte = (q) => fmt(q, q % 1 ? 6 : 0);
 const heure = (iso) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const quand = (iso) => new Date(iso).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+function jourHeure(iso) {
+  // « aujourd'hui 19:00 », « demain 19:00 » ou « lundi 19:45 » (heure de ce PC)
+  const d = new Date(iso), auj = new Date(); auj.setHours(0, 0, 0, 0);
+  const ecart = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - auj) / 86400000);
+  const jour = ecart <= 0 ? "aujourd'hui" : ecart === 1 ? "demain" : d.toLocaleDateString("fr-FR", { weekday: "long" });
+  return `${jour} ${heure(iso)}`;
+}
+function textePassage(r) {
+  if (!r?.prochain_passage) return "chaque jour avant la clôture de New York";
+  const maintenant = new Date(r.prochain_passage) - Date.now() < 60000;
+  return `${maintenant ? "dans quelques minutes" : jourHeure(r.prochain_passage)} · ${r.prochain_pour || ""}`;
+}
 
 const etat = { ticker: null, tf: "15Min", reglages: null, robot: null, compte: null, bougies: [], prevision: null,
                journal: [], prixLignes: [], watch: {}, progression: {}, historique: null };
@@ -215,7 +227,7 @@ function majRobotUI() {
   ctl.classList.toggle("actif", r.actif); ctl.classList.toggle("arrete", !r.actif);
   $("r-etat").textContent = r.actif ? "Robot actif" : "Robot arrêté";
   if (enCours) $("r-detail").textContent = `Passage en cours : ${p.courant || "…"}`;
-  else if (r.actif) $("r-detail").textContent = r.prochain_passage ? `Prochain passage vers ${heure(r.prochain_passage)}` : "Passe chaque jour avant la clôture";
+  else if (r.actif) $("r-detail").textContent = `Prochain passage ${textePassage(r)}`;
   else $("r-detail").textContent = r.planificateur ? "Aucune analyse ni aucun ordre" : "Lancement automatique non installé";
   bouton.textContent = r.actif ? "Arrêter" : "Démarrer"; bouton.disabled = false;
   const mode = $("mode");
@@ -413,6 +425,13 @@ async function majConsole() {
     for (const t of p.tickers.filter((x) => x.resume)) tete.push(`<div>  <span class="up">✓</span> ${esc(t.ticker)} · ${esc(t.resume)}</div>`);
     if (enCours && p.courant) tete.push(`<div class="up">  ▶ ${esc(p.courant)} · ${esc(p.etape || "")}</div>`);
   } else tete.push(`<div class="muted">  Aucun passage suivi pour l'instant.</div>`);
+  const rb = etat.robot;
+  if (!enCours && rb) {
+    tete.push(rb.actif
+      ? `<div class="up">  ● robot actif · en attente · prochain passage ${esc(textePassage(rb))}</div><div class="muted">    (Windows le lance toutes les 30 min ; il ne travaille que dans sa fenêtre. Rien à faire de ton côté.)</div>`
+      : `<div class="down">  ● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`);
+  }
+  if (c.lignes?.length) tete.push(`<div class="muted">  ── journal du ${esc((c.fichier || "").replace(".log", ""))} ──</div>`);
   $("t-head").innerHTML = tete.join("");
   $("t-agents").innerHTML = enCours && p.agents ? `<div class="muted">agents de ${esc(p.courant || "")} :</div>` + p.agents.map((a) =>
     `<div class="agent ${a.statut}"><span>${a.statut === "fini" ? "✓" : a.statut === "en_cours" ? "▶" : "·"} ${esc(a.libelle)}</span><div class="barre"><i></i></div><span>${a.statut === "fini" ? "fini" : a.statut === "en_cours" ? "en cours" : ""}</span></div>`).join("") : "";
