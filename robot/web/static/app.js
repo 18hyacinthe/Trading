@@ -506,6 +506,9 @@ async function majJournal() {
 
 // ---------------------------------------------------------------- console
 
+const BARRES = [["équipe d'analystes", ["Market Analyst", "News Analyst", "Fundamentals Analyst", "Quant Forecast Analyst"]],
+                ["débat haussier / baissier", ["Bull Researcher", "Bear Researcher", "Research Manager"]],
+                ["trader et revue des risques", ["Trader", "Aggressive Analyst", "Conservative Analyst", "Neutral Analyst", "Portfolio Manager"]]];
 const ANALYSTES = new Set(["Analyste technique", "Analyste news", "Analyste fondamental", "Analyste Quant EXAONE"]);
 const SEP = "- ".repeat(80);
 const milliers = (n) => (n >= 1000 ? `${fmt(n / 1000, 1)}k` : String(n || 0));
@@ -527,9 +530,22 @@ function ligneFlux(l, dernier, enCours) {
   const famille = ANALYSTES.has(l.agent) ? " ag-analyste" : l.agent === "Chercheur haussier" ? " ag-haussier" : l.agent === "Chercheur baissier" ? " ag-baissier" : "";
   const titre = l.detail && l.detail !== l.txt ? ` title="${esc(l.detail)}"` : "";
   const texte = l.genre === "outil"
-    ? `<span class="f-txt f-ligne-outil${tape}"><span>${esc(l.txt)}</span><span class="f-pts"></span>${duree}</span>`
+    ? `<span class="f-txt f-ligne-outil${tape}"><span>${esc(l.txt)}${l.fois > 1 ? ` <span class="muted">×${l.fois}</span>` : ""}</span><span class="f-pts"></span>${duree}</span>`
     : `<span class="f-txt${tape}"${titre}>${esc(l.txt)}${duree && l.genre !== "decision" ? " " + duree : ""}</span>`;
   return `<div class="fl g-${esc(l.genre)}${famille}">${t}<span class="f-i ${couleur}">${ico}</span>${agent}${texte}</div>`;
+}
+
+function regrouper(flux) {
+  // un même outil appelé plusieurs fois par le même agent (FRED, indicateurs…) : une seule ligne « ×N »
+  const sortie = [], vus = new Map();
+  for (const l of flux) {
+    if (l.genre === "ticker") vus.clear();
+    if (l.genre !== "outil") { sortie.push(l); continue; }
+    const cle = `${l.agent}|${l.txt}`, deja = vus.get(cle);
+    if (deja) { deja.fois += 1; deja.duree = Math.max(deja.duree || 0, l.duree || 0); continue; }
+    const copie = { ...l, fois: 1 }; vus.set(cle, copie); sortie.push(copie);
+  }
+  return sortie;
 }
 
 function ligneEquipe(p, enCours) {
@@ -549,8 +565,37 @@ function pourcent(agents, noms) {
   return Math.round((a.filter((x) => x.statut === "fini").length + 0.5 * a.filter((x) => x.statut === "en_cours").length) / a.length * 100);
 }
 
+function poser(el, html) {
+  // ne réécrit la zone que si son contenu a changé : pas de clignotement ni de saut de défilement
+  if (!el || el._html === html) return false;
+  el.innerHTML = html; el._html = html; return true;
+}
+
+function rendreActiviteSimple(p, enCours) {
+  // vue simple : l'activité du robot en direct, en version courte
+  const rb = etat.robot, flux = regrouper(p.flux || []);
+  $("s-act-etat").textContent = enCours ? `● analyse en cours${p.courant ? " · " + p.courant : ""}` : p.fin ? `dernier passage ${quand(p.fin)}` : "";
+  let html = enCours
+    ? `<div class="amber">⟳ ${esc(p.courant || "")} · ${esc(p.etape || "analyse en cours")}</div>`
+    : rb ? (rb.actif ? `<div><span class="up">●</span> robot actif · prochain passage ${esc(textePassage(rb))}</div>`
+                     : `<div class="down">● robot arrêté · clique sur « Démarrer »</div>`) : "";
+  const dernieres = flux.slice(-8);
+  html += dernieres.length ? `<div class="s-flux">${dernieres.map((l, i) => ligneFlux(l, i === dernieres.length - 1, enCours)).join("")}</div>`
+    : p.dernier ? `<div class="muted">dernier passage : ${esc(quand(p.dernier.debut))} · ${(p.dernier.decisions || []).map((x) => `${esc(x.ticker)} ${esc(x.note)} → ${esc(x.action)}`).join(" · ")}</div>` : "";
+  if (enCours) {
+    const agents = p.agents || [];
+    html += BARRES.map(([nom, noms]) => {
+      const v = pourcent(agents, noms), actif = agents.some((a) => noms.includes(a.nom) && a.statut === "en_cours");
+      return `<div class="p-barre${actif ? " actif" : ""}"><span>${actif ? "▶" : v === 100 ? "✓" : "·"} ${nom}</span><div class="barre"><i style="--v:${v}%"></i></div><span>${v} %</span></div>`;
+    }).join("");
+  }
+  poser($("s-activite"), html);
+}
+
 async function majConsole() {
   const p = await get("/api/progression"); etat.progression = p; majRobotUI();
+  const enCoursP = p.etat === "en_cours" && p.maj && Date.now() - new Date(p.maj) < 15 * 60 * 1000;
+  if (prefs.vue === "simple") rendreActiviteSimple(p, enCoursP);
   if (prefs.vue !== "complete" || prefs.caches.includes("terminal")) return;
   const c = await get("/api/console?n=60");
   const enCours = p.etat === "en_cours" && p.maj && Date.now() - new Date(p.maj) < 15 * 60 * 1000;
@@ -561,13 +606,13 @@ async function majConsole() {
   // en-tête, comme dans le terminal de la vidéo
   const mode = rb ? (rb.dry_run ? "simulation" : "paper") : "";
   const vivant = rb?.actif || enCours;
-  $("t-head").innerHTML = `<div><span class="p">$</span> <b>tradingagents</b><span class="droite ${vivant ? "up" : "muted"}">● ${vivant ? "live" : "arrêté"} · ${esc(mode)}</span></div>`
+  poser($("t-head"), `<div><span class="p">$</span> <b>tradingagents</b><span class="droite ${vivant ? "up" : "muted"}">● ${vivant ? "live" : "arrêté"} · ${esc(mode)}</span></div>`
     + (r ? `<div class="up">✓ <span class="muted">deep think   </span> ${esc(r.modeles[1])}</div><div class="up">✓ <span class="muted">quick think  </span> ${esc(r.modeles[0])}</div>`
       + `<div class="up">✓ <span class="muted">analystes 4 · chercheurs 2 · équipe risque 3 · PM 1</span></div>`
-      + `<div class="up">✓ <span class="muted">données : alpaca + yahoo · ${esc(r.tickers.join(" "))} · news · macro FRED · EXAONE</span></div>` : "");
+      + `<div class="up">✓ <span class="muted">données : alpaca + yahoo · ${esc(r.tickers.join(" "))} · news · macro FRED · EXAONE</span></div>` : ""));
 
   // le flux réel : chaque ligne vient des outils, des agents, du robot ou d'Alpaca
-  const flux = p.flux || [];
+  const flux = regrouper(p.flux || []);
   let html = "";
   if (flux.length) {
     const premierAnalyste = flux.findIndex((l) => ANALYSTES.has(l.agent) && l.genre !== "outil");
@@ -588,10 +633,12 @@ async function majConsole() {
   }
   const fluxEl = $("t-flux"), enBas = fluxEl.scrollTop + fluxEl.clientHeight >= fluxEl.scrollHeight - 30;
   const nbAvant = etat.nbLignesFlux || 0;
-  fluxEl.innerHTML = html;
-  if (flux.length > nbAvant && nbAvant) fluxEl.querySelectorAll(".fl").forEach((el, i, tous) => { if (i >= tous.length - (flux.length - nbAvant)) el.classList.add("nouveau"); });
+  if (poser(fluxEl, html)) {
+    if (flux.length > nbAvant && nbAvant) fluxEl.querySelectorAll(".fl").forEach((el, i, tous) => { if (i >= tous.length - (flux.length - nbAvant)) el.classList.add("nouveau"); });
+    // la console suit les nouvelles lignes seulement si tu étais déjà en bas (tu peux remonter lire)
+    if (enBas || !nbAvant) fluxEl.scrollTop = fluxEl.scrollHeight;
+  }
   etat.nbLignesFlux = flux.length;
-  if (enBas || enCours) fluxEl.scrollTop = fluxEl.scrollHeight;
 
   // zone fixe du bas : positions en direct, état du graphe, barres de progression
   const g = p.graphe || {}, agents = p.agents || [];
@@ -600,27 +647,26 @@ async function majConsole() {
   const enTete = enCours
     ? `<span class="amber">⟳ graphe des agents en cours${p.courant ? " · " + esc(p.courant) : ""}…</span>`
     : g.fin ? `<span>graphe terminé <span class="up">✓</span> → <b>${esc(g.resultat || "")}</b></span>` : `<span class="muted">graphe des agents</span>`;
-  const barres = [["équipe d'analystes", ["Market Analyst", "News Analyst", "Fundamentals Analyst", "Quant Forecast Analyst"]],
-                  ["débat haussier / baissier", ["Bull Researcher", "Bear Researcher", "Research Manager"]],
-                  ["trader et revue des risques", ["Trader", "Aggressive Analyst", "Conservative Analyst", "Neutral Analyst", "Portfolio Manager"]]];
-  $("t-pin").innerHTML = positions
+  const barres = BARRES;
+  poser($("t-pin"), positions
     + `<div class="p-graphe">${enTete}<span class="muted">tokens ${milliers(g.tokens)} · ${usd(g.cout || 0)}</span></div>`
     + barres.map(([nom, noms]) => {
       const v = pourcent(agents, noms), actif = agents.some((a) => noms.includes(a.nom) && a.statut === "en_cours");
       return `<div class="p-barre${actif ? " actif" : ""}"><span>${actif ? "▶" : v === 100 ? "✓" : "·"} ${nom}</span><div class="barre"><i style="--v:${v}%"></i></div><span>${v} %</span></div>`;
-    }).join("");
+    }).join(""));
 
   // barre d'état, comme en bas du terminal de la vidéo
   const s = etat.stats || {}, h = etat.horloge || {};
   const pnl = etat.compte ? etat.compte.total_pct : null;
-  $("t-status").innerHTML = `pnl <span class="${cls(pnl)}">${pct(pnl, 1)}</span> ${esc(mode)} · ordres ${s.ordres_executes ?? 0}`
-    + ` · moy. ${s.duree_moyenne_s ? fmt(s.duree_moyenne_s / 60, 1) + " min" : "–"} par analyse · données 0 $/mois · latence ${h.latence_ms != null ? h.latence_ms + " ms" : "–"}`;
+  poser($("t-status"), `pnl <span class="${cls(pnl)}">${pct(pnl, 1)}</span> ${esc(mode)} · ordres ${s.ordres_executes ?? 0}`
+    + ` · moy. ${s.duree_moyenne_s ? fmt(s.duree_moyenne_s / 60, 1) + " min" : "–"} par analyse · données 0 $/mois · latence ${h.latence_ms != null ? h.latence_ms + " ms" : "–"}`);
 
   // journal technique, replié
   const lignes = (c.lignes || []).slice(-40);
-  $("t-log").innerHTML = lignes.length ? `<details${etat.journalOuvert ? " open" : ""}><summary>journal technique du ${esc((c.fichier || "").replace(".log", ""))} (${lignes.length} lignes)</summary>`
-    + lignes.map((l) => `<div class="${/ERROR|échec/.test(l) ? "err" : /ACHAT|VENTE|envoyé/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("") + "</details>" : "";
-  $("t-log").querySelector("details")?.addEventListener("toggle", (e) => (etat.journalOuvert = e.target.open));
+  const avantLog = $("t-log")._html;
+  poser($("t-log"), lignes.length ? `<details${etat.journalOuvert ? " open" : ""}><summary>journal technique du ${esc((c.fichier || "").replace(".log", ""))} (${lignes.length} lignes)</summary>`
+    + lignes.map((l) => `<div class="${/ERROR|échec/.test(l) ? "err" : /ACHAT|VENTE|envoyé/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("") + "</details>" : "");
+  if ($("t-log")._html !== avantLog) $("t-log").querySelector("details")?.addEventListener("toggle", (e) => (etat.journalOuvert = e.target.open));
   if (majConsole.etaitEnCours && !enCours) { majJournal(); majCompte(); majStats().catch(() => {}); }
   majConsole.etaitEnCours = enCours;
 }
@@ -781,7 +827,14 @@ appliquerPrefs();
   try { await majReglages(); } catch { toast("Serveur injoignable"); }
   boucle(majRobot, 10000);
   boucle(majCompte, 5000);
-  boucle(majConsole, 2000);
+  (function boucleConsole() {
+    const tour = async () => {
+      try { await majConsole(); marquerLive(true); } catch { marquerLive(false); }
+      const p = etat.progression || {};
+      setTimeout(tour, p.etat === "en_cours" ? 1000 : 3000);  // plus réactif pendant une analyse
+    };
+    tour();
+  })();
   boucle(majJournal, 15000);
   boucle(majReglages, 30000);
   boucle(majHorloge, 30000);

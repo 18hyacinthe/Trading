@@ -325,3 +325,32 @@ body.disp-droite .terminal .term { height: auto; min-height: 460px; }
 .p-barre { grid-template-columns: minmax(210px, 250px) minmax(0, 1fr) 46px; }
 .p-barre > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @container (max-width: 520px) { .p-barre { grid-template-columns: minmax(0, 1fr) 90px 40px; } }
+
+/* ---------------- disposition pleine hauteur : graphique et console remplissent l'écran,
+   la console défile à l'intérieur et ne fait jamais défiler la page */
+body.disp-droite .rangee-haut { height: max(660px, calc(100vh - 150px)); }
+body.disp-droite .chart-panel { min-height: 0; overflow: hidden; }
+body.disp-droite .chart-zone { flex: 1; min-height: 260px; }
+body.disp-droite .chart { height: 100%; min-height: 0; }
+body.disp-droite .col-droite { min-height: 0; }
+body.disp-droite .watch { flex: 0 0 auto; max-height: 34%; }
+body.disp-droite .terminal { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+body.disp-droite .terminal .term { flex: 1; height: auto; min-height: 0; }
+body.disp-droite .t-log { max-height: 22vh; overflow: auto; flex: none; }
+.t-flux, .wl-wrap, .t-log { overscroll-behavior: contain; overflow-anchor: none; }
+.t-flux { scroll-behavior: auto; }
+@media (max-width: 1100px) {
+  body.disp-droite .rangee-haut { height: auto; }
+  body.disp-droite .chart { height: 420px; }
+  body.disp-droite .terminal { flex: none; }
+  body.disp-droite .terminal .term { flex: none; height: 520px; }
+}
+@media (max-width: 760px) {
+  body.disp-droite .chart, .chart { height: 340px; }
+  .term, body.disp-droite .terminal .term { height: 480px; }
+}
+
+/* vue simple : activité du robot en direct */
+.s-term { height: auto; max-height: 300px; overflow: auto; padding: 10px 14px; display: block; border-radius: 0 0 8px 8px; overscroll-behavior: contain; }
+.s-flux { margin: 6px 0; }
+.s-term .p-barre { margin-top: 2px; }
