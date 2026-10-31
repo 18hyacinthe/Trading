@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Robot TradingAgents × EXAONE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1l7 7-7 7-7-7z' fill='%234C8DFF'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body class="vue-simple disp-droite">
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◆</span>
+    <div><b>TradingAgents × EXAONE</b><span class="sub">Robot · compte test Alpaca</span></div>
+  </div>
+
+  <div class="robot-ctl" id="robot-ctl">
+    <span class="voyant" id="r-voyant" aria-hidden="true"></span>
+    <div class="r-txt"><b id="r-etat">Robot …</b><span id="r-detail">&nbsp;</span></div>
+    <button class="btn-go" id="r-bouton" type="button" disabled>…</button>
+  </div>
+
+  <div class="kpis vue-complete-only">
+    <div class="kpi"><span>Capital</span><b id="k-capital">–</b></div>
+    <div class="kpi"><span>Aujourd'hui</span><b id="k-jour">–</b></div>
+    <div class="kpi"><span>Depuis le début</span><b id="k-total">–</b></div>
+    <div class="kpi"><span>Cash</span><b id="k-cash">–</b></div>
+    <div class="kpi"><span>API (mois)</span><b id="k-cout">–</b></div>
+  </div>
+
+  <div class="barre-droite">
+    <span id="marche" class="pill">Marché …</span>
+    <button id="mode" class="pill bouton-pill" type="button" title="Changer de mode">…</button>
+    <span id="live" class="pill live" title="Données rafraîchies en continu"><i></i><span>LIVE</span></span>
+    <div class="seg vues" role="group" aria-label="Vue">
+      <button type="button" data-vue="simple">Simple</button><button type="button" data-vue="complete">Complète</button>
+    </div>
+    <div class="menu-aff">
+      <button type="button" class="icone" id="b-affichage" aria-haspopup="true" aria-expanded="false" title="Affichage">⚙</button>
+      <div class="pop" id="pop-affichage" hidden>
+        <div class="pop-titre">Console du robot</div>
+        <label><input type="radio" name="disp" value="droite" id="disp-droite"> À droite du graphique</label>
+        <label><input type="radio" name="disp" value="bas" id="disp-bas"> En bas</label>
+        <div class="pop-titre">Panneaux affichés</div>
+        <label><input type="checkbox" data-panneau="watch" checked> Watchlist</label>
+        <label><input type="checkbox" data-panneau="terminal" checked> Console du robot</label>
+        <label><input type="checkbox" data-panneau="cartes" checked> Prévision et décision</label>
+        <label><input type="checkbox" data-panneau="bas" checked> Positions, décisions, performance</label>
+        <label><input type="checkbox" data-panneau="volume" checked> Volumes sur le graphique</label>
+        <label><input type="checkbox" data-panneau="legende" checked> Légende du graphique</label>
+        <div class="pop-titre">Écran</div>
+        <button type="button" class="btn plein" id="b-plein">Plein écran</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<!-- VUE SIMPLE : le solde, les profits, marche/arrêt -->
+<main class="simple vue-simple-only">
+  <section class="hero">
+    <div class="solde">
+      <span class="lbl">Solde du compte</span>
+      <b id="s-solde">–</b>
+      <div class="gains">
+        <div><span class="lbl">Profit total</span><b id="s-total">–</b></div>
+        <div><span class="lbl">Aujourd'hui</span><b id="s-jour">–</b></div>
+        <div><span class="lbl">Acheter et garder (SPY)</span><b id="s-spy">–</b></div>
+      </div>
+    </div>
+    <div class="s-graphe"><div id="s-perf" class="s-perf"></div><p class="muted s-vide" id="s-perf-vide" hidden>La courbe du solde se remplit jour après jour.</p></div>
+  </section>
+  <section class="s-grille">
+    <div class="panel">
+      <div class="panel-titre">Positions ouvertes</div>
+      <div id="s-positions" class="s-liste"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-titre">Ce que le robot a décidé <span class="muted" id="s-cout"></span></div>
+      <div id="s-decisions" class="s-liste"></div>
+    </div>
+  </section>
+  <p class="muted note-bas">Le robot décide, place les ordres avec stop et objectif, et prend ses profits tout seul. Ton rôle : le démarrer et l'arrêter. Compte test Alpaca, argent fictif.</p>
+</main>
+
+<!-- VUE COMPLÈTE -->
+<main class="complete vue-complete-only">
+  <div class="rangee-haut">
+    <section class="panel chart-panel" id="p-chart">
+      <div class="chart-head">
+        <div class="titre">
+          <b id="c-ticker">–</b>
+          <span id="c-prix" class="prix">–</span>
+          <span id="c-var" class="var">–</span>
+        </div>
+        <div class="outils">
+          <div class="seg" id="tfs" role="group" aria-label="Unité de temps">
+            <button type="button" data-tf="5Min">5m</button><button type="button" data-tf="15Min" class="on">15m</button>
+            <button type="button" data-tf="1H">1h</button><button type="button" data-tf="1D">1J</button>
+          </div>
+          <label class="tog"><input type="checkbox" id="t-ema" checked> EMA</label>
+          <label class="tog"><input type="checkbox" id="t-exaone" checked> EXAONE</label>
+          <button type="button" class="icone" id="b-agrandir" title="Agrandir le graphique">⤢</button>
+          <button type="button" id="b-analyser" class="btn-analyser">Analyser</button>
+        </div>
+      </div>
+      <div id="chart" class="chart"></div>
+      <div class="legende" data-zone="legende">
+        <span><i class="l-ema9"></i>EMA 9</span><span><i class="l-ema21"></i>EMA 21</span>
+        <span><i class="l-cone"></i>EXAONE q10 / médiane / q90</span>
+        <span><i class="l-stop"></i>Stop</span><span><i class="l-obj"></i>Objectif</span>
+        <span>▲▼ ordres exécutés · ● décisions</span>
+      </div>
+      <div class="cartes" data-zone="cartes">
+        <div class="carte" id="carte-exaone"><h3>Prévision EXAONE</h3><div class="contenu muted">Chargement… (première fois : ~20 s)</div></div>
+        <div class="carte" id="carte-decision"><h3>Dernière décision</h3><div class="contenu muted">–</div></div>
+      </div>
+    </section>
+
+    <div class="col-droite" id="col-droite">
+      <aside class="panel watch" data-zone="watch">
+        <div class="panel-titre">Watchlist <span class="muted" id="w-maj"></span></div>
+        <div class="wl-wrap"><table class="wl"><thead><tr><th>Symbole</th><th>Dernier</th><th>Var.</th></tr></thead>
+          <tbody id="watchlist"></tbody></table></div>
+      </aside>
+      <section class="panel terminal" id="p-terminal" data-zone="terminal">
+        <div class="panel-titre">Console du robot <span class="muted" id="t-etat"></span></div>
+        <div class="term" id="term">
+          <div class="t-head" id="t-head"></div>
+          <div class="t-agents" id="t-agents"></div>
+          <div class="t-log" id="t-log"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="emplacement-bas"></div>
+
+  <section class="panel bas" data-zone="bas">
+    <div class="onglets" role="tablist">
+      <button type="button" class="on" data-tab="positions">Positions</button>
+      <button type="button" data-tab="decisions">Décisions</button>
+      <button type="button" data-tab="perf">Performance</button>
+      <button type="button" data-tab="reglages">Réglages</button>
+    </div>
+    <div class="tab" id="tab-positions"><div class="tbl"><table>
+      <thead><tr><th>Ticker</th><th>Qté</th><th>Prix d'achat</th><th>Prix</th><th>Valeur</th><th>Gain latent</th><th>Stop</th><th>Objectif</th></tr></thead>
+      <tbody id="positions"></tbody></table></div></div>
+    <div class="tab" id="tab-decisions" hidden><div class="tbl"><table>
+      <thead><tr><th>Quand</th><th>Ticker</th><th>Note</th><th>Action</th><th>Hausse EXAONE</th><th>Statut</th><th>Coût</th><th></th></tr></thead>
+      <tbody id="decisions"></tbody></table></div></div>
+    <div class="tab" id="tab-perf" hidden>
+      <div class="legende"><span><i class="l-robot"></i>Robot</span><span><i class="l-spy"></i>SPY, même capital de départ</span></div>
+      <div id="perf" class="perf"></div>
+      <p class="muted" id="perf-vide" hidden>La courbe se remplit jour après jour : Alpaca enregistre une valeur du compte par jour.</p>
+    </div>
+    <div class="tab" id="tab-reglages" hidden><dl class="reglages" id="reglages"></dl>
+      <p class="muted petit">Pour changer les limites ou les tickers : fichier <code>.env</code> (voir le README).</p></div>
+  </section>
+</main>
+
+<div class="modal" id="modal" hidden>
+  <div class="boite" role="dialog" aria-modal="true" aria-labelledby="m-titre">
+    <h3 id="m-titre"></h3>
+    <p id="m-texte"></p>
+    <div class="actions"><button type="button" id="m-non" class="btn">Annuler</button><button type="button" id="m-oui" class="btn primaire">OK</button></div>
+  </div>
+</div>
+<div class="toast" id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

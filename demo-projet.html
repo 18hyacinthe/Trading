@@ -1,0 +1,306 @@
+<title>TradingAgents × EXAONE</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Source+Sans+3:wght@400;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout : une colonne de lecture (~70ch), la démo interactive déborde en pleine largeur utile */
+:root{
+  --bg:#F3F5F8; --surface:#FFFFFF; --ink:#14213A; --muted:#5A6781; --line:#D9DFE9;
+  --accent:#2453C9; --accent-soft:#E3EAFB;
+  --bull:#127A4B; --bull-soft:#E1F3EA; --bear:#B42F3A; --bear-soft:#F8E4E6; --warn:#9A6400; --warn-soft:#FBF0D9;
+  --console:#0F1A2E; --console-ink:#D6E0F5; --console-dim:#7F8DAA;
+  --f-display:"Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --f-body:"Source Sans 3", "Segoe UI", system-ui, sans-serif;
+  --f-mono:"JetBrains Mono", Consolas, "Courier New", monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0E1524; --surface:#162034; --ink:#E6ECF7; --muted:#9AA7C0; --line:#2A3650;
+  --accent:#7FA2FF; --accent-soft:#1E2B4C;
+  --bull:#5BCB93; --bull-soft:#15302A; --bear:#FF8A93; --bear-soft:#3A1D24; --warn:#F2C062; --warn-soft:#3A2E14;
+  --console:#080E1A; --console-ink:#D6E0F5; --console-dim:#6F7C98; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0E1524; --surface:#162034; --ink:#E6ECF7; --muted:#9AA7C0; --line:#2A3650;
+  --accent:#7FA2FF; --accent-soft:#1E2B4C;
+  --bull:#5BCB93; --bull-soft:#15302A; --bear:#FF8A93; --bear-soft:#3A1D24; --warn:#F2C062; --warn-soft:#3A2E14;
+  --console:#080E1A; --console-ink:#D6E0F5; --console-dim:#6F7C98; color-scheme:dark}
+
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:17px;line-height:1.6}
+.wrap{max-width:1040px;margin:0 auto;padding-block:40px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:56px}
+h1,h2,h3{font-family:var(--f-display);text-wrap:balance;line-height:1.15;margin:0}
+h1{font-size:clamp(2rem,5vw,3.1rem);font-weight:700;letter-spacing:-.01em}
+h2{font-size:clamp(1.45rem,3vw,1.9rem);font-weight:700}
+h3{font-size:1.1rem;font-weight:700}
+p{margin:0}
+.eyebrow{font-family:var(--f-mono);font-size:.75rem;letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}
+.prose{max-width:68ch;display:flex;flex-direction:column;gap:12px}
+.muted{color:var(--muted)}
+section{display:flex;flex-direction:column;gap:20px}
+header{display:flex;flex-direction:column;gap:16px}
+.lede{font-size:1.2rem;max-width:62ch}
+.stack-chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{font-family:var(--f-mono);font-size:.78rem;padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--ink)}
+.chip b{color:var(--accent);font-weight:600}
+
+/* Démo */
+.demo{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:18px}
+.rail{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px}
+.node{border:1px solid var(--line);border-radius:10px;padding:10px 8px;background:var(--bg);text-align:left;font:inherit;color:var(--muted);cursor:pointer;display:flex;flex-direction:column;gap:2px;min-width:0;transition:background .2s,border-color .2s,color .2s}
+.node .n{font-family:var(--f-mono);font-size:.7rem}
+.node .t{font-size:.86rem;font-weight:600;line-height:1.25;overflow-wrap:anywhere}
+.node.done{color:var(--ink);border-color:var(--accent-soft)}
+.node.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.node:focus-visible,.btn:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.where{font-family:var(--f-mono);font-size:.7rem;opacity:.85}
+.stage{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:18px}
+.explain{display:flex;flex-direction:column;gap:10px;min-width:0}
+.explain .tag{align-self:flex-start;font-family:var(--f-mono);font-size:.72rem;padding:3px 8px;border-radius:6px;background:var(--accent-soft);color:var(--accent)}
+.console{background:var(--console);color:var(--console-ink);border-radius:10px;padding:14px 16px;font-family:var(--f-mono);font-size:.8rem;line-height:1.55;min-height:300px;max-height:360px;overflow:auto;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.console .dim{color:var(--console-dim)}
+.console .ok{color:#6FE0A6}
+.console .ko{color:#FF9AA2}
+.console .hl{color:#9CB8FF}
+.console .wa{color:#F6CC74}
+.controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.btn{font:inherit;font-weight:600;font-size:.95rem;padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);cursor:pointer}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.45;cursor:default}
+.note{font-size:.85rem;color:var(--muted)}
+
+/* Tableaux */
+.tbl{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:620px;font-size:.95rem}
+th,td{padding:11px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{font-family:var(--f-mono);font-size:.74rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600}
+tr:last-child td{border-bottom:0}
+td:first-child{font-weight:600}
+.win{color:var(--bull);font-weight:700}
+.lose{color:var(--muted)}
+.verdict{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.box{border:1px solid var(--line);border-radius:12px;padding:16px;background:var(--surface);display:flex;flex-direction:column;gap:8px;min-width:0}
+.box.good{border-color:var(--bull);background:var(--bull-soft)}
+.box.warn{border-color:var(--warn);background:var(--warn-soft)}
+.box ul{margin:0;padding-left:20px}
+
+/* Interrupteurs */
+.env{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+.code{background:var(--console);color:var(--console-ink);border-radius:12px;padding:16px;font-family:var(--f-mono);font-size:.84rem;line-height:1.7;overflow-x:auto;white-space:pre}
+.code .k{color:#9CB8FF}.code .v{color:#6FE0A6}.code .c{color:var(--console-dim)}
+.switches{display:flex;flex-direction:column;gap:10px}
+.sw{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:start;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.sw code{font-family:var(--f-mono);font-size:.78rem;padding:2px 7px;border-radius:5px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.sw p{font-size:.93rem}
+
+/* Feuille de route */
+.road{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:0;border-left:2px solid var(--line);margin-left:10px}
+.road li{position:relative;padding:0 0 22px 26px;display:flex;flex-direction:column;gap:4px}
+.road li::before{content:"";position:absolute;left:-8px;top:5px;width:14px;height:14px;border-radius:50%;background:var(--surface);border:2px solid var(--accent)}
+.road li.you::before{background:var(--warn);border-color:var(--warn)}
+.road .ph{font-family:var(--f-mono);font-size:.74rem;color:var(--accent);letter-spacing:.05em}
+.road li.you .ph{color:var(--warn)}
+.road p{font-size:.95rem;color:var(--muted);max-width:66ch}
+
+.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.fig{font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:1.25rem;font-weight:600;color:var(--ink)}
+footer{font-size:.85rem;color:var(--muted);border-top:1px solid var(--line);padding-top:18px}
+
+@media (max-width:860px){
+  .rail{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .stage,.env,.verdict{grid-template-columns:minmax(0,1fr)}
+  .cols{grid-template-columns:minmax(0,1fr)}
+}
+@media (prefers-reduced-motion:reduce){.node{transition:none}}
+</style>
+
+<div class="wrap">
+
+<header>
+  <span class="eyebrow">Projet · trading automatique en compte test</span>
+  <h1>TradingAgents × EXAONE Forecast</h1>
+  <p class="lede">Une équipe d'agents IA (Claude) qui analyse le marché chaque jour, un modèle de prévision local (EXAONE) qui chiffre les probabilités, et un robot qui passe les ordres tout seul sur un compte test Alpaca.</p>
+  <div class="stack-chips">
+    <span class="chip"><b>Cerveau</b> Claude Haiku/Sonnet + Opus (API)</span>
+    <span class="chip"><b>Quant</b> EXAONE Forecast Finance (ton PC, CPU)</span>
+    <span class="chip"><b>Orchestration</b> TradingAgents (LangGraph)</span>
+    <span class="chip"><b>Broker</b> Alpaca Paper (actions + crypto)</span>
+  </div>
+</header>
+
+<section aria-labelledby="demo-h">
+  <div class="prose">
+    <span class="eyebrow">Démo · une journée du robot</span>
+    <h2 id="demo-h">Ce qui se passe chaque jour, étape par étape</h2>
+    <p class="muted">Clique sur « Étape suivante » ou sur une case. Les chiffres sont un <strong>exemple fictif</strong> sur NVDA pour montrer le fonctionnement, pas une vraie analyse.</p>
+  </div>
+  <div class="demo">
+    <div class="rail" id="rail" role="tablist" aria-label="Étapes du pipeline"></div>
+    <div class="stage">
+      <div class="explain" id="explain" aria-live="polite"></div>
+      <div class="console" id="console" aria-label="Journal du robot"></div>
+    </div>
+    <div class="controls">
+      <button class="btn" id="prev" type="button">← Précédent</button>
+      <button class="btn primary" id="next" type="button">Étape suivante →</button>
+      <button class="btn" id="play" type="button">▶ Lecture auto</button>
+      <button class="btn" id="reset" type="button">Recommencer</button>
+      <span class="note" id="count"></span>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="mt-h">
+  <div class="prose">
+    <span class="eyebrow">Ta question</span>
+    <h2 id="mt-h">Pourquoi Alpaca et pas MetaTrader ?</h2>
+    <p>MetaTrader 5 est excellent, mais il a été pensé pour le <strong>forex et les CFD</strong> manipulés par un humain devant son écran. Alpaca a été pensé pour <strong>des programmes qui tradent des actions</strong>. Notre projet est exactement ça.</p>
+  </div>
+  <div class="tbl">
+    <table>
+      <thead><tr><th>Critère</th><th>Alpaca Paper</th><th>MetaTrader 5 démo</th></tr></thead>
+      <tbody>
+        <tr><td>Marchés</td><td class="win">Vraies actions US + crypto</td><td class="lose">Surtout forex et CFD (actions en CFD selon le broker)</td></tr>
+        <tr><td>Adapté à TradingAgents</td><td class="win">Oui : fondamentaux, résultats SEC, news d'entreprise</td><td class="lose">Peu : pas de fondamentaux en forex</td></tr>
+        <tr><td>Connexion du robot</td><td class="win">API web : rien à laisser ouvert</td><td class="lose">Le logiciel MT5 doit rester ouvert et connecté en permanence sur ton PC</td></tr>
+        <tr><td>Compte test</td><td class="win">Gratuit, illimité, sans broker à choisir</td><td class="lose">Dépend du broker, souvent expire après 30 à 90 jours</td></tr>
+        <tr><td>Données de marché</td><td class="win">Incluses dans l'API</td><td class="lose">Celles du broker, qualité variable</td></tr>
+        <tr><td>Stop + objectif automatiques</td><td>Ordres « bracket » natifs</td><td>Possible aussi (SL/TP)</td></tr>
+        <tr><td>Compte réel plus tard</td><td class="lose">Selon ton pays de résidence : à vérifier</td><td class="win">Disponible quasiment partout via des brokers</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="verdict">
+    <div class="box good">
+      <h3>Pour tester le projet : Alpaca</h3>
+      <p>Plus simple, plus fiable pour un robot, et c'est le terrain où TradingAgents est le plus fort. Actions et crypto dans le même compte test.</p>
+    </div>
+    <div class="box warn">
+      <h3>MetaTrader reste possible plus tard</h3>
+      <p>Le connecteur broker sera une pièce interchangeable. Si un jour tu veux du forex ou un compte réel dans un pays non couvert par Alpaca, on ajoute un connecteur MT5 sans toucher au reste.</p>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="sw-h">
+  <div class="prose">
+    <span class="eyebrow">Les sécurités</span>
+    <h2 id="sw-h">Des interrupteurs dans un fichier de réglages</h2>
+    <p>Tout se règle dans un seul fichier, <code>.env</code>, que tu modifies avec le Bloc-notes. Rien n'est figé : tu changes une ligne et le robot s'adapte au prochain lancement.</p>
+  </div>
+  <div class="env">
+<div class="code"><span class="c"># --- Mode de fonctionnement ---</span>
+<span class="k">MODE</span>=<span class="v">paper</span>            <span class="c"># argent fictif uniquement</span>
+<span class="k">DRY_RUN</span>=<span class="v">true</span>           <span class="c"># true = affiche l'ordre sans l'envoyer</span>
+
+<span class="c"># --- Ce que le robot surveille ---</span>
+<span class="k">TICKERS</span>=<span class="v">AAPL,NVDA,MSFT,BTC/USD,ETH/USD</span>
+<span class="k">VARIANTE</span>=<span class="v">economique</span>     <span class="c"># ou equilibree</span>
+
+<span class="c"># --- Limites de risque ---</span>
+<span class="k">MAX_POSITION_PCT</span>=<span class="v">10</span>     <span class="c"># 10 % du capital max par ligne</span>
+<span class="k">MAX_POSITIONS</span>=<span class="v">5</span>
+<span class="k">MAX_PERTE_JOUR_PCT</span>=<span class="v">3</span>    <span class="c"># au-delà : plus d'achat aujourd'hui</span>
+<span class="k">ARRET_URGENCE</span>=<span class="v">false</span>    <span class="c"># true = tout s'arrête</span></div>
+    <div class="switches">
+      <div class="sw"><code>MODE</code><p>Sur <strong>paper</strong>, le robot ne peut parler qu'au compte test. Une ceinture de sécurité contre une mauvaise clé.</p></div>
+      <div class="sw"><code>DRY_RUN</code><p>Les premiers jours, le robot fait tout mais <strong>montre</strong> l'ordre au lieu de l'envoyer. Tu vérifies, puis tu mets <strong>false</strong>.</p></div>
+      <div class="sw"><code>MAX_…</code><p>Le LLM <strong>propose</strong>, ces limites <strong>décident</strong>. Même si l'IA s'emballe, le code coupe.</p></div>
+      <div class="sw"><code>ARRET_URGENCE</code><p>Un seul mot à changer pour tout stopper net.</p></div>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="road-h">
+  <div class="prose">
+    <span class="eyebrow">Feuille de route</span>
+    <h2 id="road-h">Les étapes jusqu'au robot autonome</h2>
+  </div>
+  <ol class="road">
+    <li class="you"><span class="ph">TOI · 5 MIN</span><h3>Créer les comptes</h3><p>Compte Alpaca Paper (gratuit) et clé API Anthropic. Tu colles toi-même les clés dans le fichier .env.</p></li>
+    <li><span class="ph">ÉTAPE 1</span><h3>Installation</h3><p>TradingAgents, EXAONE Forecast, Python 3.11+. Premier run de TradingAgents seul avec Claude pour vérifier que tout répond.</p></li>
+    <li><span class="ph">ÉTAPE 2 · COMBO B</span><h3>L'analyste Quant EXAONE</h3><p>Le nouvel agent qui chiffre la prévision (médiane, fourchettes, probabilité de hausse) et la donne au débat.</p></li>
+    <li><span class="ph">ÉTAPE 3 · COMBO C</span><h3>La gestion du risque chiffrée</h3><p>Stop et objectif calés sur les quantiles, taille de position selon la confiance, plus les garde-fous en code.</p></li>
+    <li><span class="ph">ÉTAPE 4</span><h3>Branchement Alpaca et planificateur</h3><p>Ordres automatiques avec stop et objectif attachés, lancement quotidien par le Planificateur de tâches Windows, journal et tableau de bord.</p></li>
+    <li><span class="ph">ÉTAPE 5</span><h3>Backtest</h3><p>On rejoue 1 à 2 ans d'historique. Question unique : est-ce que ça fait mieux qu'acheter et garder ?</p></li>
+    <li class="you"><span class="ph">TOI · 2 À 3 MOIS</span><h3>Compte test en automatique</h3><p>Quelques jours en DRY_RUN, puis le robot trade seul. Tu regardes le tableau de bord, et on fait le bilan chiffré à la fin.</p></li>
+  </ol>
+</section>
+
+<section aria-labelledby="cost-h">
+  <div class="prose">
+    <span class="eyebrow">À prévoir</span>
+    <h2 id="cost-h">Coût et attentes réalistes</h2>
+  </div>
+  <div class="cols">
+    <div class="box"><span class="eyebrow">Économique</span><span class="fig">≈ 45 $ / mois</span><p class="muted">Haiku + Opus, 5 tickers par jour. Pour développer et tester.</p></div>
+    <div class="box"><span class="eyebrow">Équilibrée</span><span class="fig">≈ 140 $ / mois</span><p class="muted">Sonnet + Opus, 5 tickers par jour. Si les résultats sont bons.</p></div>
+    <div class="box"><span class="eyebrow">Ton PC</span><span class="fig">0 $</span><p class="muted">EXAONE Forecast tourne sur ton processeur en quelques secondes.</p></div>
+  </div>
+  <div class="prose">
+    <p class="muted">Les coûts API sont des estimations, mesurées dès le premier run. Aucun système ne garantit un profit : le but du compte test est justement de mesurer, sans risquer d'argent, si le robot bat un simple « acheter et garder ». Quelques semaines de gains ou de pertes ne prouvent rien ; il faut au moins 2 à 3 mois.</p>
+  </div>
+</section>
+
+<footer>Projet de recherche personnel. TradingAgents se présente comme un framework de recherche ; rien ici n'est un conseil d'investissement. Les poids EXAONE Forecast sont sous licence non commerciale.</footer>
+</div>
+
+<script>
+const STEPS = [
+  {t:"Réveil", w:"Ton PC", tag:"Planificateur Windows",
+   d:"Chaque jour de bourse, une heure avant la clôture de New York, le Planificateur de tâches Windows lance le robot. Tu n'as rien à faire.",
+   log:[["dim","[21:00] Planificateur → lancement du robot"],["","Mode : paper · DRY_RUN : false · variante : economique"],["","Tickers : AAPL, NVDA, MSFT, BTC/USD, ETH/USD"],["ok","✓ Compte Alpaca Paper connecté · capital 100 000 $ (fictif)"]]},
+  {t:"Données", w:"Internet", tag:"Collecte",
+   d:"Pour chaque ticker, le robot récupère 2 ans de prix, les news du jour, les résultats financiers et le sentiment des réseaux. Uniquement des données disponibles à cette date.",
+   log:[["hl","── NVDA ──"],["","Prix : 512 jours récupérés · dernier 182,40 $"],["","News : 14 articles · Fondamentaux : SEC 10-Q"],["","Sentiment : StockTwits + Reddit"]]},
+  {t:"Prévision EXAONE", w:"Ton PC", tag:"Quant local · combo B",
+   d:"EXAONE Forecast lit les 512 derniers prix et donne une prévision à 5 jours avec des probabilités. Ce n'est pas une IA qui parle : elle sort des chiffres.",
+   log:[["","EXAONE Forecast (CPU) · horizon 5 jours · 2,1 s"],["","Médiane : 185,70 $ (+1,8 %)"],["","Fourchette 80 % : 176,10 $ → 190,90 $"],["","Pire cas 5 % : 172,30 $"],["ok","Probabilité de hausse : 64 %"]]},
+  {t:"Analystes", w:"API Claude", tag:"5 agents en parallèle",
+   d:"Cinq analystes Claude travaillent en même temps : technique, news, fondamentaux, sentiment, et le nouvel analyste Quant qui explique la prévision EXAONE.",
+   log:[["","Market     : tendance haussière, RSI 61"],["","News       : annonce produit bien reçue"],["","Fundament. : croissance du CA solide"],["wa","Sentiment  : euphorie, attention aux excès"],["hl","Quant      : 64 % de hausse, fourchette assez étroite"]]},
+  {t:"Débat", w:"API Claude", tag:"Bull contre Bear",
+   d:"Un chercheur haussier et un chercheur baissier se contredisent sur la base des rapports. Le Research Manager (Opus) tranche.",
+   log:[["ok","Bull : momentum + prévision favorable"],["ko","Bear : valorisation tendue, sentiment trop euphorique"],["hl","Research Manager (Opus) : avis HAUSSIER modéré"]]},
+  {t:"Trader + Risque", w:"API Claude", tag:"Combo C",
+   d:"Le Trader propose un ordre. L'équipe Risque le calibre avec les quantiles EXAONE : stop sous le pire cas, objectif au haut de la fourchette, taille selon la confiance.",
+   log:[["","Proposition : ACHAT NVDA"],["","Stop-loss : 172,30 $ (quantile 5 %)"],["","Objectif   : 190,90 $ (quantile 90 %)"],["","Taille     : 6 % du capital (confiance moyenne)"],["","→ 32 actions ≈ 5 837 $"]]},
+  {t:"Garde-fous", w:"Code", tag:"Le code décide",
+   d:"Avant tout envoi, le code vérifie tes limites du fichier .env. Si une règle est violée, l'ordre est bloqué, quoi qu'en pense l'IA. Puis le Portfolio Manager (Opus) donne le feu vert final.",
+   log:[["ok","✓ Position 6 % ≤ 10 % max"],["ok","✓ 3 positions ouvertes ≤ 5 max"],["ok","✓ Perte du jour 0,4 % ≤ 3 % max"],["ok","✓ Arrêt d'urgence : non"],["hl","Portfolio Manager (Opus) : APPROUVÉ"]]},
+  {t:"Ordre + journal", w:"Alpaca", tag:"Exécution",
+   d:"L'ordre part sur le compte test avec le stop et l'objectif attachés automatiquement. Tout est noté dans le journal, et le tableau de bord compare tes résultats à « acheter et garder ».",
+   log:[["ok","→ Alpaca Paper : ordre BRACKET envoyé"],["","  ACHAT 32 NVDA · stop 172,30 · objectif 190,90"],["ok","✓ Ordre exécuté"],["dim","Journal mis à jour · tableau de bord rafraîchi"],["dim","Ticker suivant : MSFT…"]]}
+];
+const rail=document.getElementById("rail"), ex=document.getElementById("explain"), con=document.getElementById("console");
+const prev=document.getElementById("prev"), next=document.getElementById("next"), play=document.getElementById("play"), reset=document.getElementById("reset"), count=document.getElementById("count");
+let i=0, timer=null;
+STEPS.forEach((s,k)=>{
+  const b=document.createElement("button");
+  b.type="button"; b.className="node"; b.id="step-"+k; b.setAttribute("role","tab");
+  b.innerHTML='<span class="n">'+String(k+1).padStart(2,"0")+'</span><span class="t">'+s.t+'</span><span class="where">'+s.w+'</span>';
+  b.addEventListener("click",()=>{stop();go(k)});
+  rail.appendChild(b);
+});
+function esc(x){return x.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
+function go(k){
+  i=Math.max(0,Math.min(STEPS.length-1,k));
+  [...rail.children].forEach((n,j)=>{n.classList.toggle("on",j===i);n.classList.toggle("done",j<i);n.setAttribute("aria-selected",j===i)});
+  const s=STEPS[i];
+  ex.innerHTML='<span class="tag">'+s.tag+'</span><h3>'+s.t+'</h3><p>'+s.d+'</p>';
+  let html="";
+  for(let j=0;j<=i;j++){STEPS[j].log.forEach(([c,l])=>{html+='<div class="'+c+'">'+esc(l)+'</div>'});if(j<i)html+='<div class="dim">&nbsp;</div>'}
+  con.innerHTML=html; con.scrollTop=con.scrollHeight;
+  prev.disabled=i===0; next.disabled=i===STEPS.length-1;
+  count.textContent="Étape "+(i+1)+" sur "+STEPS.length;
+}
+function stop(){if(timer){clearInterval(timer);timer=null;play.textContent="▶ Lecture auto"}}
+prev.addEventListener("click",()=>{stop();go(i-1)});
+next.addEventListener("click",()=>{stop();go(i+1)});
+reset.addEventListener("click",()=>{stop();go(0)});
+play.addEventListener("click",()=>{
+  if(timer){stop();return}
+  if(i===STEPS.length-1)go(0);
+  play.textContent="❚❚ Pause";
+  timer=setInterval(()=>{if(i>=STEPS.length-1){stop();return}go(i+1)},2600);
+});
+go(0);
+</script>

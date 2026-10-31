@@ -1,0 +1,24 @@
+# Secrets : jamais sur GitHub
+.env
+.env.*
+!.env.example
+!TradingAgents/.env.example
+!TradingAgents/.env.enterprise.example
+
+# Environnement Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Résultats personnels du robot (compte, journal, rapports, logs)
+resultats/
+resultats_*.txt
+
+# Historique git d'origine de TradingAgents (gardé en local, voir README)
+.git-tradingagents/
+
+# Outils locaux
+.claude/
+*.tmp

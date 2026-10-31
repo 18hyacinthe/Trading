@@ -1,0 +1,502 @@
+From 9acedafabca276210fb15d01571446d159839782 Mon Sep 17 00:00:00 2001
+From: 18hyacinthe <agbehyavargas@gmail.com>
+Date: Sat, 31 Oct 2026 05:15:59 +0000
+Subject: [PATCH] Add EXAONE Forecast quant analyst and json_schema structured
+ output for Claude
+
+- New Quant Forecast Analyst fed by EXAONE Forecast quantiles (point-in-time)
+- Forecast report read by researchers, risk debaters and trader
+- Anthropic structured outputs via json_schema (forced tool use is refused by Opus 5.5)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tradingagents/agents/__init__.py              |   2 +
+ .../agents/analysts/forecast_analyst.py       |  47 +++++++
+ .../agents/researchers/bear_researcher.py     |   2 +
+ .../agents/researchers/bull_researcher.py     |   2 +
+ .../agents/risk_mgmt/aggressive_debator.py    |   2 +
+ .../agents/risk_mgmt/conservative_debator.py  |   2 +
+ .../agents/risk_mgmt/neutral_debator.py       |   2 +
+ tradingagents/agents/state.py                 |   1 +
+ tradingagents/agents/trader/trader.py         |   9 ++
+ tradingagents/dataflows/exaone_forecast.py    | 132 ++++++++++++++++++
+ tradingagents/default_config.py               |   3 +
+ tradingagents/graph/analyst_execution.py      |   6 +
+ tradingagents/graph/propagation.py            |   1 +
+ tradingagents/graph/setup.py                  |   3 +
+ tradingagents/graph/trading_graph.py          |   1 +
+ tradingagents/llm_clients/anthropic_client.py |   6 +
+ tradingagents/reporting.py                    |   1 +
+ 17 files changed, 222 insertions(+)
+ create mode 100644 tradingagents/agents/analysts/forecast_analyst.py
+ create mode 100644 tradingagents/dataflows/exaone_forecast.py
+
+diff --git a/tradingagents/agents/__init__.py b/tradingagents/agents/__init__.py
+index 169b709..036c826 100644
+--- a/tradingagents/agents/__init__.py
++++ b/tradingagents/agents/__init__.py
+@@ -1,3 +1,4 @@
++from .analysts.forecast_analyst import create_forecast_analyst
+ from .analysts.fundamentals_analyst import create_fundamentals_analyst
+ from .analysts.market_analyst import create_market_analyst
+ from .analysts.news_analyst import create_news_analyst
+@@ -19,6 +20,7 @@ __all__ = [
+     "create_bear_researcher",
+     "create_bull_researcher",
+     "create_research_manager",
++    "create_forecast_analyst",
+     "create_fundamentals_analyst",
+     "create_market_analyst",
+     "create_neutral_debator",
+diff --git a/tradingagents/agents/analysts/forecast_analyst.py b/tradingagents/agents/analysts/forecast_analyst.py
+new file mode 100644
+index 0000000..d485eb0
+--- /dev/null
++++ b/tradingagents/agents/analysts/forecast_analyst.py
+@@ -0,0 +1,47 @@
++"""Quant Forecast Analyst: reads an EXAONE Forecast quantile forecast and explains it.
++
++The numbers come from the model, not the LLM: the forecast runs first and its
++figures open the report verbatim, so no agent downstream reads a price level
++the model did not produce. The LLM only interprets them for the debate.
++"""
++
++from datetime import datetime
++
++from langchain_core.messages import AIMessage
++
++from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
++from tradingagents.dataflows.config import get_config
++
++
++def create_forecast_analyst(llm):
++    def forecast_analyst_node(state):
++        ticker = state["company_of_interest"]
++        trade_date = datetime.strptime(state["trade_date"], "%Y-%m-%d").date()
++        horizon = int(get_config().get("forecast_horizon", 5))
++
++        try:
++            from tradingagents.dataflows.exaone_forecast import CONTEXT_DAYS, forecast
++
++            fc = forecast(ticker, trade_date, horizon)
++        except Exception as exc:  # a missing forecast must not stop the run
++            report = f"(EXAONE Forecast unavailable for {ticker} on {trade_date}: {exc})"
++            return {"messages": [AIMessage(content=report)], "forecast_report": report}
++
++        prompt = f"""You are a quantitative analyst. Below is a probabilistic price forecast from EXAONE Forecast, a time-series foundation model that reads only the last {CONTEXT_DAYS} daily closes. It knows nothing about news, earnings or fundamentals: it extrapolates the statistical behaviour of the price series.
++
++{get_instrument_context_from_state(state)}
++
++{fc.to_report()}
++
++Write a short report (under 250 words) for the research and risk teams:
++1. Direction and strength of the signal: expected move against the width of the 80 % band, and the probability of a rise. A probability between 45 % and 55 %, or an expected move small next to the band, is no signal.
++2. Risk levels the model implies: a protective stop near the 5 % or 10 % quantile and a target near the 90 % quantile, as absolute prices, with the reward-to-risk ratio they give.
++3. What the band width says about expected volatility over the horizon.
++4. Limits: a statistical extrapolation that other analysts must confirm or contradict.
++Use only the numbers above; do not invent any. Give no rating, recommendation or transaction proposal (no "**Rating**:" or "FINAL TRANSACTION PROPOSAL:" line): the trader decides.""" + get_language_instruction()
++
++        response = llm.invoke(prompt)
++        report = f"### EXAONE Forecast (model output)\n\n{fc.to_report()}\n\n### Interpretation\n\n{response.content}"
++        return {"messages": [AIMessage(content=report)], "forecast_report": report}
++
++    return forecast_analyst_node
+diff --git a/tradingagents/agents/researchers/bear_researcher.py b/tradingagents/agents/researchers/bear_researcher.py
+index d483e89..a5d458f 100644
+--- a/tradingagents/agents/researchers/bear_researcher.py
++++ b/tradingagents/agents/researchers/bear_researcher.py
+@@ -19,6 +19,7 @@ def create_bear_researcher(llm):
+         sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
+         news_report = report_or_absent(state["news_report"], "news")
+         fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
++        forecast_report = report_or_absent(state.get("forecast_report", ""), "quantitative forecast")
+         instrument_context = get_instrument_context_from_state(state)
+         asset_type = state.get("asset_type", "stock")
+         target_label = "stock" if asset_type == "stock" else "asset"
+@@ -45,6 +46,7 @@ Market research report: {market_research_report}
+ Social media sentiment report: {sentiment_report}
+ Latest world affairs news: {news_report}
+ {fundamentals_label}: {fundamentals_report}
++Quantitative price forecast (EXAONE Forecast model): {forecast_report}
+ Conversation history of the debate: {history}
+ Last bull argument: {current_response}
+ Use this information to deliver a compelling bear argument, refute the bull's claims, and engage in a dynamic debate that demonstrates the risks and weaknesses of investing in the {target_label}.
+diff --git a/tradingagents/agents/researchers/bull_researcher.py b/tradingagents/agents/researchers/bull_researcher.py
+index a671d13..013c6b2 100644
+--- a/tradingagents/agents/researchers/bull_researcher.py
++++ b/tradingagents/agents/researchers/bull_researcher.py
+@@ -19,6 +19,7 @@ def create_bull_researcher(llm):
+         sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
+         news_report = report_or_absent(state["news_report"], "news")
+         fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
++        forecast_report = report_or_absent(state.get("forecast_report", ""), "quantitative forecast")
+         instrument_context = get_instrument_context_from_state(state)
+         asset_type = state.get("asset_type", "stock")
+         target_label = "stock" if asset_type == "stock" else "asset"
+@@ -43,6 +44,7 @@ Market research report: {market_research_report}
+ Social media sentiment report: {sentiment_report}
+ Latest world affairs news: {news_report}
+ {fundamentals_label}: {fundamentals_report}
++Quantitative price forecast (EXAONE Forecast model): {forecast_report}
+ Conversation history of the debate: {history}
+ Last bear argument: {current_response}
+ Use this information to deliver a compelling bull argument, refute the bear's concerns, and engage in a dynamic debate that demonstrates the strengths of the bull position.
+diff --git a/tradingagents/agents/risk_mgmt/aggressive_debator.py b/tradingagents/agents/risk_mgmt/aggressive_debator.py
+index 4d977dc..303574a 100644
+--- a/tradingagents/agents/risk_mgmt/aggressive_debator.py
++++ b/tradingagents/agents/risk_mgmt/aggressive_debator.py
+@@ -24,6 +24,7 @@ def create_aggressive_debator(llm):
+         sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
+         news_report = report_or_absent(state["news_report"], "news")
+         fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
++        forecast_report = report_or_absent(state.get("forecast_report", ""), "quantitative forecast")
+         instrument_context = get_instrument_context_from_state(state)
+         portfolio_context = get_portfolio_context_from_state(state)
+ 
+@@ -41,6 +42,7 @@ Market Research Report: {market_research_report}
+ Social Media Sentiment Report: {sentiment_report}
+ Latest World Affairs Report: {news_report}
+ Company Fundamentals Report: {fundamentals_report}
++Quantitative Price Forecast (EXAONE Forecast model): {forecast_report}
+ Here is the current conversation history: {history} Here are the last arguments from the conservative analyst: {current_conservative_response} Here are the last arguments from the neutral analyst: {current_neutral_response}. If there are no responses from the other viewpoints yet, present your own argument based on the available data.
+ 
+ Engage actively by addressing any specific concerns raised, refuting the weaknesses in their logic, and asserting the benefits of risk-taking to outpace market norms. Maintain a focus on debating and persuading, not just presenting data. Challenge each counterpoint to underscore why a high-risk approach is optimal. Output conversationally as if you are speaking without any special formatting.""" + get_language_instruction()
+diff --git a/tradingagents/agents/risk_mgmt/conservative_debator.py b/tradingagents/agents/risk_mgmt/conservative_debator.py
+index e8207a8..8fb76a7 100644
+--- a/tradingagents/agents/risk_mgmt/conservative_debator.py
++++ b/tradingagents/agents/risk_mgmt/conservative_debator.py
+@@ -24,6 +24,7 @@ def create_conservative_debator(llm):
+         sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
+         news_report = report_or_absent(state["news_report"], "news")
+         fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
++        forecast_report = report_or_absent(state.get("forecast_report", ""), "quantitative forecast")
+         instrument_context = get_instrument_context_from_state(state)
+         portfolio_context = get_portfolio_context_from_state(state)
+ 
+@@ -41,6 +42,7 @@ Market Research Report: {market_research_report}
+ Social Media Sentiment Report: {sentiment_report}
+ Latest World Affairs Report: {news_report}
+ Company Fundamentals Report: {fundamentals_report}
++Quantitative Price Forecast (EXAONE Forecast model): {forecast_report}
+ Here is the current conversation history: {history} Here is the last response from the aggressive analyst: {current_aggressive_response} Here is the last response from the neutral analyst: {current_neutral_response}. If there are no responses from the other viewpoints yet, present your own argument based on the available data.
+ 
+ Engage by questioning their optimism and emphasizing the potential downsides they may have overlooked. Address each of their counterpoints to showcase why a conservative stance is ultimately the safest path for the firm's assets. Focus on debating and critiquing their arguments to demonstrate the strength of a low-risk strategy over their approaches. Output conversationally as if you are speaking without any special formatting.""" + get_language_instruction()
+diff --git a/tradingagents/agents/risk_mgmt/neutral_debator.py b/tradingagents/agents/risk_mgmt/neutral_debator.py
+index 9abd041..075b84f 100644
+--- a/tradingagents/agents/risk_mgmt/neutral_debator.py
++++ b/tradingagents/agents/risk_mgmt/neutral_debator.py
+@@ -24,6 +24,7 @@ def create_neutral_debator(llm):
+         sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
+         news_report = report_or_absent(state["news_report"], "news")
+         fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
++        forecast_report = report_or_absent(state.get("forecast_report", ""), "quantitative forecast")
+         instrument_context = get_instrument_context_from_state(state)
+         portfolio_context = get_portfolio_context_from_state(state)
+ 
+@@ -41,6 +42,7 @@ Market Research Report: {market_research_report}
+ Social Media Sentiment Report: {sentiment_report}
+ Latest World Affairs Report: {news_report}
+ Company Fundamentals Report: {fundamentals_report}
++Quantitative Price Forecast (EXAONE Forecast model): {forecast_report}
+ Here is the current conversation history: {history} Here is the last response from the aggressive analyst: {current_aggressive_response} Here is the last response from the conservative analyst: {current_conservative_response}. If there are no responses from the other viewpoints yet, present your own argument based on the available data.
+ 
+ Engage actively by analyzing both sides critically, addressing weaknesses in the aggressive and conservative arguments to advocate for a more balanced approach. Challenge each of their points to illustrate why a moderate risk strategy might offer the best of both worlds, providing growth potential while safeguarding against extreme volatility. Focus on debating rather than simply presenting data, aiming to show that a balanced view can lead to the most reliable outcomes. Output conversationally as if you are speaking without any special formatting.""" + get_language_instruction()
+diff --git a/tradingagents/agents/state.py b/tradingagents/agents/state.py
+index dc48132..e64fd00 100644
+--- a/tradingagents/agents/state.py
++++ b/tradingagents/agents/state.py
+@@ -53,6 +53,7 @@ class AgentState(MessagesState):
+     sentiment_report: Annotated[str, "Report from the Sentiment Analyst"]
+     news_report: Annotated[str, "Report from the News Analyst on company and world news"]
+     fundamentals_report: Annotated[str, "Report from the Fundamentals Analyst"]
++    forecast_report: Annotated[str, "Report from the Quant Forecast Analyst (EXAONE Forecast quantiles)"]
+ 
+     # researcher team discussion step
+     investment_debate_state: Annotated[
+diff --git a/tradingagents/agents/trader/trader.py b/tradingagents/agents/trader/trader.py
+index 8993095..58721b6 100644
+--- a/tradingagents/agents/trader/trader.py
++++ b/tradingagents/agents/trader/trader.py
+@@ -30,6 +30,7 @@ def create_trader(llm):
+         # report is empty when the user did not select the market analyst, so
+         # only offer it (and the grounding instruction) when it has content.
+         market_report = (state["market_report"] or "").strip()
++        forecast_report = (state.get("forecast_report") or "").strip()
+         portfolio_context = get_portfolio_context_from_state(state)
+ 
+         if market_report:
+@@ -42,6 +43,14 @@ def create_trader(llm):
+         else:
+             grounding = ""
+             report_section = ""
++        # The quantile forecast gives the stop and target a measured distribution
++        # to sit on: the 5-10 % quantiles for the stop, the 90 % for the target.
++        if forecast_report:
++            grounding += (
++                "Check the stop-loss and target against the quantitative forecast's "
++                "quantiles: a stop inside the 10 % quantile is likely to be hit by noise. "
++            )
++            report_section += f"Quantitative Price Forecast (EXAONE Forecast):\n{forecast_report}\n\n"
+ 
+         messages = [
+             {
+diff --git a/tradingagents/dataflows/exaone_forecast.py b/tradingagents/dataflows/exaone_forecast.py
+new file mode 100644
+index 0000000..302dc6f
+--- /dev/null
++++ b/tradingagents/dataflows/exaone_forecast.py
+@@ -0,0 +1,132 @@
++"""EXAONE Forecast (LG AI Research) probabilistic price forecast for one ticker.
++
++The model only sees closes up to and including the analysis date, so no
++future data leaks into the forecast and backtests stay point-in-time.
++Runs on CPU; the 202M-parameter Finance checkpoint downloads on first use.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import date, timedelta
++from functools import lru_cache
++
++import numpy as np
++import pandas as pd
++import yfinance as yf
++
++CONTEXT_DAYS = 512
++
++
++@dataclass
++class Forecast:
++    ticker: str
++    as_of: str
++    horizon: int
++    last_price: float
++    median: float            # prix médian prévu à l'horizon
++    q05: float               # pire cas raisonnable (5 %)
++    q10: float
++    q90: float
++    q95: float               # meilleur cas raisonnable (95 %)
++    prob_up: float           # probabilité que le prix finisse au-dessus du dernier prix
++    median_path: list[float]
++    q10_path: list[float] = field(default_factory=list)
++    q90_path: list[float] = field(default_factory=list)
++
++    @property
++    def expected_return(self) -> float:
++        return self.median / self.last_price - 1
++
++    @property
++    def band_width(self) -> float:
++        """Largeur de la fourchette 10-90 % en % du prix : plus c'est étroit, plus le modèle est confiant."""
++        return (self.q90 - self.q10) / self.last_price
++
++    def to_report(self) -> str:
++        pct = lambda x: f"{x / self.last_price - 1:+.1%}"  # noqa: E731
++        return (
++            f"EXAONE Forecast, {self.ticker} au {self.as_of}, horizon {self.horizon} jours de bourse\n"
++            f"- Dernier prix : {self.last_price:,.2f}\n"
++            f"- Médiane prévue : {self.median:,.2f} ({pct(self.median)})\n"
++            f"- Fourchette 80 % (q10-q90) : {self.q10:,.2f} à {self.q90:,.2f} "
++            f"({pct(self.q10)} / {pct(self.q90)})\n"
++            f"- Extrêmes 90 % (q05-q95) : {self.q05:,.2f} à {self.q95:,.2f} "
++            f"({pct(self.q05)} / {pct(self.q95)})\n"
++            f"- Probabilité de hausse : {self.prob_up:.0%}\n"
++            f"- Largeur de la fourchette 80 % : {self.band_width:.1%} du prix"
++        )
++
++
++def yahoo_symbol(ticker: str) -> str:
++    """BTC/USD (format Alpaca) -> BTC-USD (format Yahoo)."""
++    return ticker.replace("/", "-")
++
++
++def load_closes(ticker: str, as_of: date) -> pd.Series:
++    """Clôtures journalières jusqu'à as_of inclus, sur ~2,5 ans."""
++    start = as_of - timedelta(days=int(CONTEXT_DAYS * 1.6) + 30)
++    df = yf.download(
++        yahoo_symbol(ticker), start=start.isoformat(),
++        end=(as_of + timedelta(days=1)).isoformat(),
++        interval="1d", auto_adjust=True, progress=False,
++    )
++    if df is None or df.empty:
++        raise ValueError(f"Aucun prix trouvé pour {ticker}")
++    closes = df["Close"]
++    if isinstance(closes, pd.DataFrame):
++        closes = closes.iloc[:, 0]
++    closes = closes.dropna()
++    closes = closes[closes.index.date <= as_of]
++    return closes.tail(CONTEXT_DAYS)
++
++
++@lru_cache(maxsize=1)
++def _model():
++    from exaone_forecast.finance import from_pretrained
++
++    return from_pretrained(device="cpu")
++
++
++def _interp_cdf_at(levels: np.ndarray, values: np.ndarray, x: float) -> float:
++    """P(prix final <= x) en interpolant entre les quantiles."""
++    order = np.argsort(values)
++    v, lv = values[order], levels[order]
++    if x <= v[0]:
++        return float(lv[0])
++    if x >= v[-1]:
++        return float(lv[-1])
++    return float(np.interp(x, v, lv))
++
++
++def forecast(ticker: str, as_of: date | None = None, horizon: int = 5) -> Forecast:
++    as_of = as_of or date.today()
++    closes = load_closes(ticker, as_of)
++    series = closes.to_numpy(dtype=np.float64)
++
++    fc = _model()
++    q = np.asarray(fc.predict(series, horizon=horizon))  # (1, n_quantiles, horizon)
++    q = q.reshape(-1, q.shape[-2], q.shape[-1])[0]
++    levels = np.asarray(fc.quantiles, dtype=np.float64)
++
++    final = q[:, -1]  # distribution du prix au dernier jour de l'horizon
++    at = lambda lvl: float(np.interp(lvl, levels, final))  # noqa: E731
++    last = float(series[-1])
++    path = lambda lvl: [float(np.interp(lvl, levels, q[:, h])) for h in range(horizon)]  # noqa: E731
++    median_path = path(0.5)
++
++    return Forecast(
++        ticker=ticker,
++        as_of=closes.index[-1].date().isoformat(),
++        horizon=horizon,
++        last_price=last,
++        median=at(0.5),
++        q05=at(0.05),
++        q10=at(0.10),
++        q90=at(0.90),
++        q95=at(0.95),
++        prob_up=1 - _interp_cdf_at(levels, final, last),
++        median_path=median_path,
++        q10_path=path(0.10),
++        q90_path=path(0.90),
++    )
+diff --git a/tradingagents/default_config.py b/tradingagents/default_config.py
+index 2ce4fad..ad999b7 100644
+--- a/tradingagents/default_config.py
++++ b/tradingagents/default_config.py
+@@ -31,6 +31,7 @@ _ENV_OVERRIDES = {
+     "TRADINGAGENTS_GOOGLE_THINKING_LEVEL":   "google_thinking_level",
+     "TRADINGAGENTS_OPENAI_REASONING_EFFORT": "openai_reasoning_effort",
+     "TRADINGAGENTS_ANTHROPIC_EFFORT":        "anthropic_effort",
++    "TRADINGAGENTS_FORECAST_HORIZON":        "forecast_horizon",
+ }
+ 
+ 
+@@ -178,6 +179,8 @@ def build_default_config() -> dict:
+         # Trading days from the first close after the analysis date over which a
+         # decision's outcome is measured, for reflection and for the backtest figures.
+         "holding_period_days": 5,
++        # Trading days ahead the Quant Forecast Analyst's EXAONE forecast covers.
++        "forecast_horizon": 5,
+         "benchmark_ticker": None,
+         "benchmark_map": {
+             ".NS":  "^NSEI",       # NSE India (Nifty 50)
+diff --git a/tradingagents/graph/analyst_execution.py b/tradingagents/graph/analyst_execution.py
+index 3a4d0f7..7f5515b 100644
+--- a/tradingagents/graph/analyst_execution.py
++++ b/tradingagents/graph/analyst_execution.py
+@@ -43,6 +43,12 @@ ANALYST_NODE_SPECS: dict[str, AnalystNodeSpec] = {
+         report_key="fundamentals_report",
+         tools=fundamentals_analyst.TOOLS,
+     ),
++    "forecast": AnalystNodeSpec(
++        # Runs EXAONE Forecast itself before calling the model, so it has no tools.
++        key="forecast",
++        agent_node="Quant Forecast Analyst",
++        report_key="forecast_report",
++    ),
+ }
+ 
+ 
+diff --git a/tradingagents/graph/propagation.py b/tradingagents/graph/propagation.py
+index a4b5834..9971474 100644
+--- a/tradingagents/graph/propagation.py
++++ b/tradingagents/graph/propagation.py
+@@ -62,6 +62,7 @@ class Propagator:
+             "fundamentals_report": "",
+             "sentiment_report": "",
+             "news_report": "",
++            "forecast_report": "",
+         }
+ 
+     def get_graph_args(self, callbacks: list | None = None) -> dict[str, Any]:
+diff --git a/tradingagents/graph/setup.py b/tradingagents/graph/setup.py
+index 7cb53be..2c9a199 100644
+--- a/tradingagents/graph/setup.py
++++ b/tradingagents/graph/setup.py
+@@ -11,6 +11,7 @@ from tradingagents.agents import (
+     create_bear_researcher,
+     create_bull_researcher,
+     create_conservative_debator,
++    create_forecast_analyst,
+     create_fundamentals_analyst,
+     create_market_analyst,
+     create_neutral_debator,
+@@ -117,6 +118,7 @@ class GraphSetup:
+                 - "social": Sentiment analyst
+                 - "news": News analyst
+                 - "fundamentals": Fundamentals analyst
++                - "forecast": Quant Forecast analyst (EXAONE Forecast)
+             memory_node: Node that settles past decisions and returns the run's
+                 ``past_context``. It runs alongside the analysts.
+         """
+@@ -127,6 +129,7 @@ class GraphSetup:
+             "social": lambda: create_sentiment_analyst(self.quick_thinking_llm),
+             "news": lambda: create_news_analyst(self.quick_thinking_llm),
+             "fundamentals": lambda: create_fundamentals_analyst(self.quick_thinking_llm),
++            "forecast": lambda: create_forecast_analyst(self.quick_thinking_llm),
+         }
+ 
+         bull_researcher_node = create_bull_researcher(self.quick_thinking_llm)
+diff --git a/tradingagents/graph/trading_graph.py b/tradingagents/graph/trading_graph.py
+index 54c5d3f..063f87e 100644
+--- a/tradingagents/graph/trading_graph.py
++++ b/tradingagents/graph/trading_graph.py
+@@ -444,6 +444,7 @@ class TradingAgentsGraph:
+             "sentiment_report": final_state["sentiment_report"],
+             "news_report": final_state["news_report"],
+             "fundamentals_report": final_state["fundamentals_report"],
++            "forecast_report": final_state.get("forecast_report", ""),
+             "investment_debate_state": {
+                 "bull_history": final_state["investment_debate_state"]["bull_history"],
+                 "bear_history": final_state["investment_debate_state"]["bear_history"],
+diff --git a/tradingagents/llm_clients/anthropic_client.py b/tradingagents/llm_clients/anthropic_client.py
+index ab0a21c..25ae972 100644
+--- a/tradingagents/llm_clients/anthropic_client.py
++++ b/tradingagents/llm_clients/anthropic_client.py
+@@ -50,6 +50,12 @@ class NormalizedChatAnthropic(ChatAnthropic):
+     def invoke(self, input, config=None, **kwargs):
+         return normalize_content(super().invoke(input, config, **kwargs))
+ 
++    def with_structured_output(self, schema, *, method="json_schema", **kwargs):
++        # Forced tool calling, langchain-anthropic's default, is refused by Opus 5.5,
++        # Sonnet 5.5 and Fable 5.1 and by any model with thinking on; Claude's
++        # native structured outputs (output_config.format) work on all of them.
++        return super().with_structured_output(schema, method=method, **kwargs)
++
+ 
+ class AnthropicClient(BaseLLMClient):
+     """Client for Anthropic Claude models."""
+diff --git a/tradingagents/reporting.py b/tradingagents/reporting.py
+index 800f6a2..ad6be42 100644
+--- a/tradingagents/reporting.py
++++ b/tradingagents/reporting.py
+@@ -53,6 +53,7 @@ _SECTIONS = (
+         ("Sentiment Analyst", "sentiment.md", ("sentiment_report",)),
+         ("News Analyst", "news.md", ("news_report",)),
+         ("Fundamentals Analyst", "fundamentals.md", ("fundamentals_report",)),
++        ("Quant Forecast Analyst", "forecast.md", ("forecast_report",)),
+     )),
+     ("II. Research Team Decision", "2_research", (
+         ("Bull Researcher", "bull.md", ("investment_debate_state", "bull_history")),
+-- 
+2.54.0.windows.1
+

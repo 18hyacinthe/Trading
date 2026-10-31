@@ -1,0 +1,379 @@
+"""Serveur du tableau de bord en temps réel (http://127.0.0.1:8080).
+
+Il ne lit que des données gratuites : Alpaca (compte, ordres, cours), le journal,
+la progression du robot et EXAONE (sur ton PC). Le seul appel payant possible
+est le bouton « Analyser », qui lance le robot sur un ticker après confirmation.
+
+    python -m robot.web
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from alpaca.data.enums import DataFeed
+from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
+from alpaca.data.requests import CryptoBarsRequest, CryptoSnapshotRequest, StockBarsRequest, StockSnapshotRequest
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+from alpaca.trading.enums import QueryOrderStatus
+from alpaca.trading.requests import GetOrdersRequest
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from robot import config, journal, progression
+from robot.compte import client
+from robot.risque import est_crypto
+
+NY = ZoneInfo("America/New_York")
+STATIC = Path(__file__).parent / "static"
+RAPPORTS = config.ROOT / "resultats" / "reports"
+LOGS = config.ROOT / "resultats" / "logs"
+MARCHES = ("SPY", "QQQ", "GLD")  # repères affichés dans la watchlist, jamais tradés
+
+UNITES = {"Min": TimeFrameUnit.Minute, "H": TimeFrameUnit.Hour, "D": TimeFrameUnit.Day}
+TIMEFRAMES = {"5Min": (5, "Min", 4), "15Min": (15, "Min", 10), "1H": (1, "H", 30), "1D": (1, "D", 500)}
+
+app = FastAPI(title="Robot de trading")
+r = config.charger()
+tc = client(r)
+cles = (os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"])
+actions_data = StockHistoricalDataClient(*cles)
+crypto_data = CryptoHistoricalDataClient(*cles)
+
+_cache: dict[str, tuple[float, object]] = {}
+_verrou_cache = threading.Lock()
+_analyse: subprocess.Popen | None = None
+
+
+def cache(cle: str, ttl: float, calcul):
+    with _verrou_cache:
+        trouve = _cache.get(cle)
+        if trouve and time.time() - trouve[0] < ttl:
+            return trouve[1]
+    valeur = calcul()
+    with _verrou_cache:
+        _cache[cle] = (time.time(), valeur)
+    return valeur
+
+
+def _ticker_de(symbole: str) -> str:
+    return next((t for t in r.tickers if t.replace("/", "") == symbole), symbole)
+
+
+# --- Compte, positions, réglages -------------------------------------------------
+
+@app.get("/api/compte")
+def compte():
+    def calcul():
+        a = tc.get_account()
+        capital, veille = float(a.equity), float(a.last_equity)
+        positions = []
+        for p in tc.get_all_positions():
+            t = _ticker_de(p.symbol)
+            achat = journal.dernier_achat(t) or {}
+            positions.append({
+                "ticker": t, "qty": float(p.qty), "prix_achat": float(p.avg_entry_price),
+                "prix": float(p.current_price), "valeur": float(p.market_value),
+                "gain": float(p.unrealized_pl), "gain_pct": float(p.unrealized_plpc),
+                "stop": achat.get("stop"), "objectif": achat.get("objectif"),
+            })
+        return {"capital": capital, "veille": veille, "cash": float(a.cash),
+                "jour_pct": (capital / veille - 1) if veille else 0.0,
+                "total_pct": capital / 100_000 - 1, "positions": positions}
+    return cache("compte", 5, calcul)
+
+
+@app.get("/api/reglages")
+def reglages():
+    rr = config.charger()
+    entrees = journal.lire()
+    mois = datetime.now().strftime("%Y-%m")
+    return {
+        "mode": rr.mode, "dry_run": rr.dry_run, "arret_urgence": rr.arret_urgence,
+        "tickers": list(rr.tickers), "marches": list(MARCHES), "variante": rr.variante,
+        "modeles": rr.modeles, "max_position_pct": rr.max_position_pct, "max_positions": rr.max_positions,
+        "max_perte_jour_pct": rr.max_perte_jour_pct, "risque_par_trade_pct": rr.risque_par_trade_pct,
+        "cout_mois": round(sum(e.get("cout_usd", 0) for e in entrees if e.get("jour", "").startswith(mois)), 2),
+        "cout_total": round(sum(e.get("cout_usd", 0) for e in entrees), 2),
+    }
+
+
+@app.get("/api/horloge")
+def horloge():
+    def calcul():
+        c = tc.get_clock()
+        return {"ouvert": c.is_open, "prochaine_ouverture": c.next_open.isoformat(),
+                "prochaine_cloture": c.next_close.isoformat(), "maintenant": c.timestamp.isoformat()}
+    return cache("horloge", 30, calcul)
+
+
+# --- Cours ------------------------------------------------------------------------
+
+@app.get("/api/watchlist")
+def watchlist():
+    def calcul():
+        lignes = []
+        actions = [t for t in r.tickers if not est_crypto(t)] + list(MARCHES)
+        cryptos = [t for t in r.tickers if est_crypto(t)]
+        snaps = {}
+        if actions:
+            snaps.update(actions_data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=actions, feed=DataFeed.IEX)))
+        if cryptos:
+            snaps.update(crypto_data.get_crypto_snapshot(CryptoSnapshotRequest(symbol_or_symbols=cryptos)))
+        for t in list(r.tickers) + list(MARCHES):
+            s = snaps.get(t)
+            if not s or not s.latest_trade:
+                lignes.append({"ticker": t, "prix": None, "var": None, "suivi": t in r.tickers})
+                continue
+            prix = float(s.latest_trade.price)
+            ref = s.previous_daily_bar.close if s.previous_daily_bar else None
+            lignes.append({"ticker": t, "prix": prix, "var": (prix / ref - 1) if ref else None,
+                           "suivi": t in r.tickers, "crypto": est_crypto(t)})
+        return lignes
+    return cache("watchlist", 3, calcul)
+
+
+@app.get("/api/bougies")
+def bougies(ticker: str, tf: str = "15Min"):
+    if tf not in TIMEFRAMES:
+        raise HTTPException(400, f"tf parmi {list(TIMEFRAMES)}")
+    n, unite, jours = TIMEFRAMES[tf]
+
+    def calcul():
+        debut = datetime.now(UTC) - timedelta(days=jours * (2 if est_crypto(ticker) else 3))
+        frame = TimeFrame(n, UNITES[unite])
+        if est_crypto(ticker):
+            res = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=ticker, timeframe=frame, start=debut))
+        else:
+            res = actions_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=ticker, timeframe=frame,
+                                                               start=debut, feed=DataFeed.IEX))
+        barres = res.data.get(ticker, [])[-400:]
+        return [{"time": int(b.timestamp.timestamp()), "open": b.open, "high": b.high, "low": b.low,
+                 "close": b.close, "volume": b.volume} for b in barres]
+    return cache(f"bougies:{ticker}:{tf}", 10, calcul)
+
+
+@app.get("/api/prevision")
+def prevision(ticker: str):
+    """Prévision EXAONE du jour (sur ton PC, gratuite), gardée en mémoire jusqu'au lendemain."""
+    jour = datetime.now(NY).date()
+
+    def calcul():
+        from tradingagents.dataflows.exaone_forecast import forecast
+
+        fc = forecast(ticker, jour, r.forecast_horizon)
+        return {"ticker": ticker, "date": fc.as_of, "horizon": fc.horizon, "prix": fc.last_price,
+                "mediane": fc.median, "q05": fc.q05, "q10": fc.q10, "q90": fc.q90, "q95": fc.q95,
+                "prob_hausse": fc.prob_up, "chemin_median": fc.median_path,
+                "chemin_q10": fc.q10_path, "chemin_q90": fc.q90_path}
+    try:
+        return cache(f"prevision:{ticker}:{jour}", 6 * 3600, calcul)
+    except Exception as exc:
+        raise HTTPException(503, f"EXAONE indisponible : {exc}") from exc
+
+
+# --- Décisions, ordres, progression --------------------------------------------
+
+def _lien_rapport(chemin: str) -> str | None:
+    # les premières entrées du journal pointaient sous complete_report.md/
+    chemin = (chemin or "").replace("complete_report.md\\", "").replace("complete_report.md/", "")
+    try:
+        return "/rapports/" + Path(chemin).relative_to(RAPPORTS).as_posix()
+    except (ValueError, TypeError):
+        return None
+
+
+@app.get("/api/journal")
+def decisions(ticker: str | None = None, n: int = 60):
+    entrees = [e for e in journal.lire() if not ticker or e.get("ticker") == ticker]
+    sortie = []
+    for e in reversed(entrees[-n:]):
+        sortie.append({k: e.get(k) for k in ("horodatage", "jour", "ticker", "note", "action", "qty", "prix_ref",
+                                             "stop", "objectif", "statut", "detail", "raisons", "cout_usd", "dry_run")}
+                      | {"prevision": e.get("prevision", {}), "rapport": _lien_rapport(e.get("rapport", "")),
+                         "controles": e.get("controles", [])})
+    return sortie
+
+
+@app.get("/api/ordres")
+def ordres(ticker: str):
+    """Ordres exécutés sur le compte test : les flèches d'achat et de vente du graphique."""
+    def calcul():
+        res = tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, symbols=[ticker], limit=200))
+        return [{"time": int(o.filled_at.timestamp()), "cote": o.side.value, "prix": float(o.filled_avg_price),
+                 "qty": float(o.filled_qty)} for o in res if o.filled_at and o.filled_avg_price]
+    return cache(f"ordres:{ticker}", 10, calcul)
+
+
+@app.get("/api/historique")
+def historique():
+    from robot.tableau_de_bord import _benchmark, _historique
+
+    def calcul():
+        pts = _historique(tc)
+        bench = _benchmark(pts)
+        return {"points": [{"time": int(d.timestamp()), "robot": e} for d, e in pts],
+                "spy": [{"time": int(d.timestamp()), "valeur": v} for (d, _), v in zip(pts, bench or [], strict=False)]}
+    return cache("historique", 300, calcul)
+
+
+@app.get("/api/progression")
+def suivi():
+    etat = progression._lire()
+    etat["analyse_lancee_ici"] = _analyse is not None and _analyse.poll() is None
+    return etat
+
+
+@app.get("/api/console")
+def console(n: int = 200):
+    fichier = LOGS / f"{datetime.now(NY).date().isoformat()}.log"
+    if not fichier.exists():
+        fichiers = sorted(LOGS.glob("20*.log"))
+        if not fichiers:
+            return {"fichier": None, "lignes": []}
+        fichier = fichiers[-1]
+    lignes = fichier.read_text(encoding="utf-8", errors="replace").splitlines()
+    # on garde les lignes du robot, pas les traces d'erreur détaillées
+    lignes = [ligne for ligne in lignes if ligne[:2].isdigit()]
+    return {"fichier": fichier.name, "lignes": lignes[-n:]}
+
+
+class Demande(BaseModel):
+    ticker: str
+
+
+def _exiger_entete(x_robot: str | None) -> None:
+    # un autre site ouvert dans le navigateur ne peut pas ajouter cet en-tête sans autorisation (CORS)
+    if x_robot != "1":
+        raise HTTPException(403, "En-tête X-Robot manquant.")
+
+
+@app.post("/api/analyser")
+def analyser(d: Demande, x_robot: str | None = Header(default=None)):
+    """Lance le robot sur un ticker (≈ 0,22 $). La page demande confirmation avant d'appeler cette route."""
+    global _analyse
+    _exiger_entete(x_robot)
+    ticker = d.ticker.upper()
+    if ticker not in config.charger().tickers:
+        raise HTTPException(400, f"{ticker} n'est pas dans TICKERS")
+    etat = progression._lire()
+    recent = etat.get("maj") and datetime.fromisoformat(etat["maj"]) > datetime.now() - timedelta(minutes=10)
+    if (_analyse and _analyse.poll() is None) or (etat.get("etat") == "en_cours" and recent):
+        raise HTTPException(409, "Une analyse est déjà en cours.")
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONWARNINGS": "ignore"}
+    _analyse = subprocess.Popen(
+        [sys.executable, "-m", "robot.robot_du_jour", "--forcer", "--tickers", ticker],
+        cwd=config.ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return {"lance": ticker}
+
+
+# --- Démarrer, arrêter, mode --------------------------------------------------
+
+TACHE = "Robot Trading EXAONE"
+
+
+def _planificateur_installe() -> bool:
+    res = subprocess.run(["schtasks", "/Query", "/TN", TACHE], capture_output=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return res.returncode == 0
+
+
+def _arreter_passages_en_cours() -> int:
+    """Arrête un passage du robot en train de tourner (lancé par le Planificateur ou par le bouton)."""
+    script = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+              "Where-Object { $_.CommandLine -match 'robot.robot_du_jour' } | "
+              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }")
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    arretes = [ligne for ligne in res.stdout.split() if ligne.strip().isdigit()]
+    if arretes:
+        etat = progression._lire()
+        if etat.get("etat") == "en_cours":
+            progression.fin_passage()
+    return len(arretes)
+
+
+@app.get("/api/robot")
+def robot_etat():
+    rr = config.charger()
+    planif = cache("planificateur", 60, _planificateur_installe)
+    prochain = None
+    try:
+        h = tc.get_clock()
+        prochain = (h.next_close - timedelta(minutes=70)).isoformat()
+    except Exception:
+        pass
+    return {"actif": planif and not rr.arret_urgence, "arret_urgence": rr.arret_urgence,
+            "planificateur": planif, "dry_run": rr.dry_run, "prochain_passage": prochain}
+
+
+class Commande(BaseModel):
+    action: str                     # demarrer ou arreter
+
+
+@app.post("/api/robot")
+def robot_commande(c: Commande, x_robot: str | None = Header(default=None)):
+    _exiger_entete(x_robot)
+    if c.action == "demarrer":
+        if not _planificateur_installe():
+            script = config.ROOT / "planificateur.ps1"
+            res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                                 capture_output=True, text=True, cwd=config.ROOT,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            with _verrou_cache:
+                _cache.pop("planificateur", None)
+            if not _planificateur_installe():
+                raise HTTPException(500, f"Installation du Planificateur impossible : {res.stderr.strip()[:300]}")
+        config.ecrire("ARRET_URGENCE", "false")
+        return {"ok": True, "message": "Robot démarré : il passera chaque jour avant la clôture de New York."}
+    if c.action == "arreter":
+        config.ecrire("ARRET_URGENCE", "true")
+        n = _arreter_passages_en_cours()
+        msg = "Robot arrêté." + (" Passage en cours interrompu." if n else "")
+        return {"ok": True, "message": msg + " Les stops déjà posés chez Alpaca restent actifs."}
+    raise HTTPException(400, "action : demarrer ou arreter")
+
+
+class Mode(BaseModel):
+    dry_run: bool
+
+
+@app.post("/api/mode")
+def changer_mode(m: Mode, x_robot: str | None = Header(default=None)):
+    _exiger_entete(x_robot)
+    config.ecrire("DRY_RUN", "true" if m.dry_run else "false")
+    return {"ok": True, "dry_run": m.dry_run}
+
+
+# --- Pages --------------------------------------------------------------------
+
+RAPPORTS.mkdir(parents=True, exist_ok=True)
+app.mount("/rapports", StaticFiles(directory=RAPPORTS, html=True), name="rapports")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/")
+def accueil():
+    return FileResponse(STATIC / "index.html")
+
+
+def demarrer(port: int = 8080, ouvrir: bool = True) -> None:
+    import uvicorn
+
+    if ouvrir:
+        import webbrowser
+
+        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+
