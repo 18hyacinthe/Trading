@@ -1,6 +1,6 @@
 """Serveur du tableau de bord en temps réel (http://127.0.0.1:8080).
 
-Il ne lit que des données gratuites : Alpaca (compte, ordres, cours), le journal,
+Il ne lit que des données gratuites : Alpaca (compte, ordres, cours), la base SQLite,
 la progression du robot et EXAONE (sur ton PC). Le seul appel payant possible
 est le bouton « Analyser », qui lance le robot sur un ticker après confirmation.
 
@@ -19,17 +19,17 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from alpaca.data.enums import DataFeed
-from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
-from alpaca.data.requests import CryptoBarsRequest, CryptoSnapshotRequest, StockBarsRequest, StockSnapshotRequest
+from alpaca.data.requests import CryptoBarsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetOrdersRequest
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from robot import config, journal, progression
+from robot import config, db, marche, progression
 from robot.compte import client
 from robot.risque import est_crypto
 
@@ -43,11 +43,11 @@ UNITES = {"Min": TimeFrameUnit.Minute, "H": TimeFrameUnit.Hour, "D": TimeFrameUn
 TIMEFRAMES = {"1Min": (1, "Min", 1), "5Min": (5, "Min", 4), "15Min": (15, "Min", 10), "1H": (1, "H", 30), "1D": (1, "D", 500)}
 
 app = FastAPI(title="Robot de trading")
+# refuse les requêtes dont l'adresse n'est pas ce PC (protège du « DNS rebinding » par une page web malveillante)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 r = config.charger()
 tc = client(r)
-cles = (os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"])
-actions_data = StockHistoricalDataClient(*cles)
-crypto_data = CryptoHistoricalDataClient(*cles)
+actions_data, crypto_data = marche.clients()
 
 _cache: dict[str, tuple[float, object]] = {}
 _verrou_cache = threading.Lock()
@@ -65,8 +65,12 @@ def cache(cle: str, ttl: float, calcul):
     return valeur
 
 
+def _tickers() -> tuple[str, ...]:
+    return config.charger().tickers  # relu à chaque fois : un ticker ajouté au .env apparaît sans redémarrer
+
+
 def _ticker_de(symbole: str) -> str:
-    return next((t for t in r.tickers if t.replace("/", "") == symbole), symbole)
+    return next((t for t in _tickers() if t.replace("/", "") == symbole.replace("/", "")), symbole)
 
 
 # --- Compte, positions, réglages -------------------------------------------------
@@ -79,7 +83,7 @@ def compte():
         positions = []
         for p in tc.get_all_positions():
             t = _ticker_de(p.symbol)
-            achat = journal.dernier_achat(t) or {}
+            achat = db.niveaux_actuels(t) or {}
             positions.append({
                 "ticker": t, "qty": float(p.qty), "prix_achat": float(p.avg_entry_price),
                 "prix": float(p.current_price), "valeur": float(p.market_value),
@@ -88,22 +92,25 @@ def compte():
             })
         return {"capital": capital, "veille": veille, "cash": float(a.cash),
                 "jour_pct": (capital / veille - 1) if veille else 0.0,
-                "total_pct": capital / 100_000 - 1, "positions": positions}
+                "total_pct": capital / config.charger().capital_depart - 1, "positions": positions}
     return cache("compte", 5, calcul)
 
 
 @app.get("/api/reglages")
 def reglages():
     rr = config.charger()
-    entrees = journal.lire()
-    mois = datetime.now().strftime("%Y-%m")
+    mois = datetime.now(NY).strftime("%Y-%m")
+    with db.connexion() as con:
+        cout_mois, cout_total = con.execute(
+            "SELECT COALESCE(SUM(CASE WHEN substr(jour, 1, 7) = ? THEN cout_usd END), 0), COALESCE(SUM(cout_usd), 0) "
+            "FROM decisions", (mois,)).fetchone()
     return {
         "mode": rr.mode, "dry_run": rr.dry_run, "arret_urgence": rr.arret_urgence,
         "tickers": list(rr.tickers), "marches": list(MARCHES), "variante": rr.variante,
         "modeles": rr.modeles, "max_position_pct": rr.max_position_pct, "max_positions": rr.max_positions,
         "max_perte_jour_pct": rr.max_perte_jour_pct, "risque_par_trade_pct": rr.risque_par_trade_pct,
-        "cout_mois": round(sum(e.get("cout_usd", 0) for e in entrees if e.get("jour", "").startswith(mois)), 2),
-        "cout_total": round(sum(e.get("cout_usd", 0) for e in entrees), 2),
+        "cout_mois": round(cout_mois, 2), "cout_total": round(cout_total, 2),
+        "capital_depart": rr.capital_depart,
     }
 
 
@@ -118,38 +125,22 @@ def horloge():
 
 # --- Cours ------------------------------------------------------------------------
 
-def _dernier_prix(s) -> float:
-    """Le prix le plus récent : le dernier échange, ou le milieu de la cotation s'il est plus frais.
-
-    La crypto s'échange par à-coups sur Alpaca (parfois rien pendant des minutes),
-    alors que la meilleure offre et la meilleure demande bougent en continu.
-    """
-    t, q = s.latest_trade, s.latest_quote
-    if q and q.bid_price and q.ask_price and q.timestamp > t.timestamp:
-        return (float(q.bid_price) + float(q.ask_price)) / 2
-    return float(t.price)
-
-
 @app.get("/api/watchlist")
 def watchlist():
     def calcul():
+        tickers = _tickers()
+        tous = list(tickers) + [m for m in MARCHES if m not in tickers]
+        snaps = marche.snapshots(tous)
         lignes = []
-        actions = [t for t in r.tickers if not est_crypto(t)] + list(MARCHES)
-        cryptos = [t for t in r.tickers if est_crypto(t)]
-        snaps = {}
-        if actions:
-            snaps.update(actions_data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=actions, feed=DataFeed.IEX)))
-        if cryptos:
-            snaps.update(crypto_data.get_crypto_snapshot(CryptoSnapshotRequest(symbol_or_symbols=cryptos)))
-        for t in list(r.tickers) + list(MARCHES):
+        for t in tous:
             s = snaps.get(t)
-            if not s or not s.latest_trade:
-                lignes.append({"ticker": t, "prix": None, "var": None, "suivi": t in r.tickers})
+            if not s or (s.latest_trade is None and s.latest_quote is None):
+                lignes.append({"ticker": t, "prix": None, "var": None, "suivi": t in tickers})
                 continue
-            prix = _dernier_prix(s)
+            prix = marche.dernier_prix(s)
             ref = s.previous_daily_bar.close if s.previous_daily_bar else None
             lignes.append({"ticker": t, "prix": prix, "var": (prix / ref - 1) if ref else None,
-                           "suivi": t in r.tickers, "crypto": est_crypto(t)})
+                           "suivi": t in tickers, "crypto": est_crypto(t)})
         return lignes
     return cache("watchlist", 1.5, calcul)
 
@@ -206,9 +197,8 @@ def _lien_rapport(chemin: str) -> str | None:
 
 @app.get("/api/journal")
 def decisions(ticker: str | None = None, n: int = 60):
-    entrees = [e for e in journal.lire() if not ticker or e.get("ticker") == ticker]
     sortie = []
-    for e in reversed(entrees[-n:]):
+    for e in db.decisions(n, ticker):
         sortie.append({k: e.get(k) for k in ("horodatage", "jour", "ticker", "note", "action", "qty", "prix_ref",
                                              "stop", "objectif", "statut", "detail", "raisons", "cout_usd", "dry_run")}
                       | {"prevision": e.get("prevision", {}), "rapport": _lien_rapport(e.get("rapport", "")),
@@ -277,6 +267,9 @@ def analyser(d: Demande, x_robot: str | None = Header(default=None)):
     ticker = d.ticker.upper()
     if ticker not in config.charger().tickers:
         raise HTTPException(400, f"{ticker} n'est pas dans TICKERS")
+    if not est_crypto(ticker) and not tc.get_clock().is_open:
+        raise HTTPException(409, "La bourse de New York est fermée : aucun ordre ne pourrait partir. "
+                                 "Les actions s'analysent pendant les heures d'ouverture ; la crypto, à tout moment.")
     etat = progression._lire()
     recent = etat.get("maj") and datetime.fromisoformat(etat["maj"]) > datetime.now() - timedelta(minutes=10)
     if (_analyse and _analyse.poll() is None) or (etat.get("etat") == "en_cours" and recent):
@@ -288,6 +281,28 @@ def analyser(d: Demande, x_robot: str | None = Header(default=None)):
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return {"lance": ticker}
+
+
+@app.get("/api/stats")
+def stats():
+    """Historique tiré de la base : profit par mois et par ticker, décisions, justesse d'EXAONE."""
+    return cache("stats", 30, lambda: db.statistiques(config.charger().capital_depart))
+
+
+def _synchro_continue() -> None:
+    """Toutes les 5 minutes : ordres Alpaca, photo du compte, prévisions échues (tout est gratuit)."""
+    while True:
+        try:
+            db.importer_journal()
+            db.synchroniser(tc, config.charger().tickers)
+            with _verrou_cache:
+                _cache.pop("stats", None)
+        except Exception as exc:
+            print(f"Synchronisation de l'historique en échec : {exc}")
+        time.sleep(300)
+
+
+threading.Thread(target=_synchro_continue, daemon=True, name="synchro-historique").start()
 
 
 # --- Démarrer, arrêter, mode --------------------------------------------------

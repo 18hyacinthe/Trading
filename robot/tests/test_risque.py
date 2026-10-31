@@ -105,3 +105,34 @@ def test_emergency_stop_and_live_mode_block_everything_even_sells():
     assert autorise(verifier(vente, compte, R))
     assert not autorise(verifier(vente, compte, replace(R, arret_urgence=True)))
     assert not autorise(verifier(vente, compte, replace(R, mode="live")))
+
+
+def test_pending_buy_counts_toward_the_line_so_a_second_click_buys_nothing():
+    compte = replace(VIDE, achats_en_attente={"NVDA": 9_800})
+    assert proposer("NVDA", "Buy", FC(), compte, R).action == "RIEN"
+
+
+def test_pending_buy_counts_as_an_open_position():
+    occupes = {t: Position(qty=1, valeur=1_000) for t in ("A", "B", "C", "D")}
+    compte = replace(VIDE, positions=occupes, achats_en_attente={"E": 5_000})
+    assert not autorise(verifier(proposer("NVDA", "Buy", FC(), compte, R), compte, R))
+
+
+def test_stock_orders_are_blocked_while_new_york_is_closed_but_not_crypto():
+    ferme = replace(VIDE, marche_ouvert=False)
+    c = verifier(proposer("NVDA", "Buy", FC(), ferme, R), ferme, R)
+    assert [x.nom for x in c if not x.ok] == ["Bourse de New York ouverte"]
+    btc = proposer("BTC/USD", "Buy", FC(last_price=70_000, q10=66_000, q90=76_000, prob_up=0.6), ferme, R)
+    assert autorise(verifier(btc, ferme, R))
+
+
+def test_underweight_keeps_a_stop_and_the_old_target_on_the_remainder():
+    compte = replace(VIDE, positions={"NVDA": Position(qty=40, valeur=8_000, stop=180.0, objectif=230.0)})
+    p = proposer("NVDA", "Underweight", FC(), compte, R)
+    assert (p.qty, p.stop, p.objectif, p.stop_actuel) == (20, 192.31, 230.0, 180.0)
+
+
+def test_live_price_shifts_stop_and_target_by_the_same_percentage():
+    from robot.robot_du_jour import recaler
+    n = recaler(FC(last_price=200, q10=190, q90=220), 210)
+    assert (n.last_price, round(n.q10, 2), round(n.q90, 2)) == (210, 199.5, 231.0)

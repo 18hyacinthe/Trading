@@ -49,6 +49,7 @@ class Reglages:
     risque_par_trade_pct: float   # perte acceptée si le stop est touché, en % du capital
     ratio_gain_risque_min: float  # en dessous : pas d'achat
     forecast_horizon: int
+    capital_depart: float = 100_000.0  # pour calculer le profit depuis le début
 
     @property
     def modeles(self) -> tuple[str, str]:
@@ -67,7 +68,10 @@ def ecrire(cle: str, valeur: str) -> None:
             break
     else:
         lignes.append(f"{cle}={valeur}")
-    fichier.write_text("\n".join(lignes) + "\n", encoding="utf-8")
+    # fichier temporaire puis remplacement : un robot qui démarre au même instant ne lit jamais un .env à moitié écrit
+    tmp = fichier.with_name(".env.tmp")
+    tmp.write_text("\n".join(lignes) + "\n", encoding="utf-8")
+    os.replace(tmp, fichier)
     os.environ[cle] = valeur
 
 
@@ -90,4 +94,5 @@ def charger() -> Reglages:
         risque_par_trade_pct=_float("RISQUE_PAR_TRADE_PCT", 1),
         ratio_gain_risque_min=_float("RATIO_GAIN_RISQUE_MIN", 1.0),
         forecast_horizon=int(_float("FORECAST_HORIZON", 5)),
+        capital_depart=_float("CAPITAL_DEPART", 100_000),
     )

@@ -40,9 +40,9 @@ Chaque jour de bourse, environ une heure avant la clôture de New York, pour cha
 6. Risque        3 agents (agressif, neutre, prudent), puis Portfolio Manager           (Haiku + Opus)
                  → note finale : Buy / Overweight / Hold / Underweight / Sell
 7. Ordre chiffré la note devient une quantité, un stop et un objectif                  (code)
-8. Garde-fous    7 contrôles ; un seul en échec bloque l'ordre                          (code)
+8. Garde-fous    8 contrôles ; un seul en échec bloque l'ordre                          (code)
 9. Alpaca        ordre envoyé au compte test (ou seulement affiché si DRY_RUN=true)
-10. Journal      décision notée, tableau de bord mis à jour
+10. Historique   décision notée dans la base SQLite, ordres et solde recopiés d'Alpaca
 ```
 
 La crypto (BTC/USD, ETH/USD) est analysée en même temps que les actions, et aussi les jours sans bourse (week-ends, jours fériés), entre 19 h et 21 h UTC.
@@ -90,13 +90,39 @@ Le bouton **« Analyser maintenant »** lance le robot sur le ticker affiché. C
 
 Tout le reste ne lit que des données gratuites : Alpaca (compte, ordres, cours IEX), le journal et EXAONE.
 
+### L'historique (base SQLite)
+
+Tout est gardé dans **`resultats\robot.db`**, un seul fichier, sur ton PC uniquement (jamais envoyé sur GitHub). Il survit à une remise à zéro du compte Alpaca.
+
+| Table | Contenu |
+|---|---|
+| `passages` | Chaque passage du robot : début, fin, tickers, mode, coût total |
+| `decisions` | Chaque décision : note, prévision EXAONE (quantiles, probabilité de hausse), action, quantité, stop, objectif, garde-fous, rapport, coût |
+| `ordres` | Tous les ordres Alpaca recopiés en local, avec les stops et objectifs des brackets |
+| `soldes` | Une photo du compte par jour, avec le cours du SPY pour comparer |
+| `positions` | L'état des positions à chaque photo |
+| `verifs` | Ce qui s'est vraiment passé 5 jours de bourse après chaque prévision EXAONE |
+
+**Mise à jour :**
+- à chaque passage du robot ;
+- toutes les 5 minutes tant que le tableau de bord est ouvert.
+
+C'est gratuit : seuls Alpaca et Yahoo sont lus.
+
+**L'onglet Historique** (et le bloc Historique de la vue simple) affiche :
+- le profit par mois ;
+- le gain réalisé et latent par ticker ;
+- le bilan des décisions ;
+- **si EXAONE avait raison** : pourcentage de bonnes directions, et part des prix finaux tombés dans la fourchette 80 % (idéalement 80 %).
+
 ### Les autres endroits
 
 | Quoi | Où | Comment l'ouvrir |
 |---|---|---|
 | **Résumé statique** (sans serveur) | `resultats\tableau_de_bord.html` | Double-clic. Régénéré à chaque passage du robot. |
 | **Rapport complet d'une analyse** : chaque agent, le débat, la décision argumentée | `resultats\reports\<TICKER>_<date>\complete_report.html` | Double-clic. Le lien est aussi dans le journal (colonne `rapport`). |
-| **Journal des décisions** : une ligne par ticker et par jour | `resultats\journal.jsonl` | Bloc-notes, ou le tableau de bord qui le présente |
+| **Historique complet** (base SQLite) : passages, décisions, ordres, soldes, positions, vérification des prévisions | `resultats\robot.db` | Onglet **Historique** du tableau de bord, ou n'importe quel outil SQLite (ex. DB Browser for SQLite) |
+| **Copie de secours des décisions**, lisible au Bloc-notes | `resultats\journal.jsonl` | Bloc-notes |
 | **Ce que le robot a fait aujourd'hui** | `resultats\logs\<date>.log` | Bloc-notes |
 | **Ton compte test** : ordres, positions, historique | https://app.alpaca.markets (choisis « Paper Trading ») | Navigateur |
 
@@ -265,22 +291,31 @@ C'est la plus petite de ces deux limites :
 
 Exemple réel (NVDA, 30/10/2026, compte de 100 000 $) : note Buy, prix 204,64 $, stop 192,31 $, objectif 219,92 $, ratio 1,24 → **48 actions ≈ 9 823 $**.
 
-### Les 7 garde-fous
+### Les 8 garde-fous
 
 1. Compte test uniquement (`MODE=paper`).
 2. Arrêt d'urgence désactivé.
-3. Perte du jour sous `MAX_PERTE_JOUR_PCT`.
-4. Nombre de positions ≤ `MAX_POSITIONS`.
-5. Ligne ≤ `MAX_POSITION_PCT` du capital.
-6. Cash suffisant. Le robot **n'utilise jamais l'effet de levier**, même si Alpaca propose 4 fois le capital.
-7. Stop-loss défini, sous le prix.
+3. Bourse de New York ouverte, pour les ordres sur actions. Un ordre passé bourse fermée partirait à l'ouverture, au prix du « gap », sur l'analyse de la veille. La crypto n'est pas concernée.
+4. Perte du jour sous `MAX_PERTE_JOUR_PCT`.
+5. Nombre de positions ≤ `MAX_POSITIONS`, achats en attente compris.
+6. Ligne ≤ `MAX_POSITION_PCT` du capital, achats en attente compris.
+7. Cash suffisant, moins les achats déjà en attente. Le robot **n'utilise jamais l'effet de levier**, même si Alpaca propose 4 fois le capital.
+8. Stop-loss défini, strictement entre 0 et le prix.
 
-Les ventes ne passent que par les contrôles 1 et 2, puisqu'elles réduisent toujours le risque.
+Les ventes ne passent que par les contrôles 1 à 3, puisqu'elles réduisent toujours le risque.
+
+D'autres sécurités sont dans le code :
+- **Un seul passage à la fois** sur le PC (verrou), et **pas de double analyse** d'un ticker le même jour : un ticker analysé avec le bouton n'est pas repayé au passage automatique.
+- **Prix d'entrée en direct** (Alpaca) : stop et objectif EXAONE sont recalés sur le prix réel, au lieu de la clôture de la veille.
 
 ### Comment les ordres partent chez Alpaca
 
 - **Actions** : ordre « bracket ». L'achat, le stop et l'objectif partent ensemble, et Alpaca les surveille en continu, même PC éteint.
-- **Crypto** : Alpaca n'accepte pas de bracket. Le robot achète, puis pose un **stop-limit** de vente (qui vend jusqu'à 1 % sous le stop). L'**objectif** est contrôlé par le robot à chaque passage : s'il est atteint, il vend sans même lancer d'analyse.
+- **Crypto** : Alpaca n'accepte pas de bracket. Le robot achète, puis pose un **stop-limit** de vente (qui vend jusqu'à 3 % sous le stop). L'**objectif** est contrôlé par le robot à chaque passage : s'il est atteint, il vend sans même lancer d'analyse. Un achat crypto non exécuté en 30 secondes est annulé, pour ne jamais rester sans stop.
+- **Une position n'est jamais laissée sans protection.**
+  - Avant une vente, le robot annule les stops et objectifs puis **attend qu'Alpaca confirme l'annulation**.
+  - Si la vente échoue quand même, **le stop est reposé**.
+  - Après une vente partielle (Underweight), le reste reçoit un nouveau stop, avec l'ancien objectif lié en « OCO » pour les actions : le premier touché annule l'autre.
 
 ---
 
@@ -361,10 +396,12 @@ Trading\
 │   ├── config.py            lecture des réglages du .env
 │   ├── analyse.py           fait noter un ticker par TradingAgents, mesure le coût
 │   ├── risque.py            note + prévision → ordre chiffré
-│   ├── garde_fous.py        les 7 contrôles avant tout envoi
+│   ├── garde_fous.py        les 8 contrôles avant tout envoi
 │   ├── execution.py         envoi des ordres à Alpaca (bracket, stop crypto, ventes)
-│   ├── compte.py            lecture du compte Alpaca Paper
-│   ├── journal.py           journal des décisions
+│   ├── compte.py            lecture du compte Alpaca Paper (positions, achats en attente, bourse ouverte)
+│   ├── marche.py            prix en direct chez Alpaca
+│   ├── db.py                base SQLite : historique, synchro Alpaca, statistiques
+│   ├── journal.py           écrit chaque décision dans la base (et en copie dans journal.jsonl)
 │   ├── robot_du_jour.py     le passage quotidien complet
 │   ├── tableau_de_bord.py   génère le résumé statique HTML
 │   ├── progression.py       avancement en direct du passage et des agents
@@ -377,7 +414,8 @@ Trading\
 │   └── tests\               tests automatiques
 └── resultats\
     ├── tableau_de_bord.html
-    ├── journal.jsonl
+    ├── robot.db             historique complet (SQLite)
+    ├── journal.jsonl        copie de secours des décisions
     ├── reports\             rapports complets de chaque analyse
     ├── logs\                ce que le robot a fait, jour par jour
     └── etat\                marque des passages déjà faits

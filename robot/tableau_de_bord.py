@@ -17,7 +17,6 @@ from robot import journal
 from robot.config import ROOT, Reglages
 
 SORTIE = ROOT / "resultats" / "tableau_de_bord.html"
-CAPITAL_DEPART = 100_000.0
 
 
 def _historique(tc: TradingClient) -> list[tuple[datetime, float]]:
@@ -87,7 +86,7 @@ def generer(tc: TradingClient, r: Reglages, sortie: Path = SORTIE) -> Path:
     capital = float(acct.equity)
     points = _historique(tc)
     bench = _benchmark(points)
-    perf = capital / CAPITAL_DEPART - 1
+    perf = capital / r.capital_depart - 1
     perf_spy = (bench[-1] / bench[0] - 1) if bench else None
     entrees = journal.lire()
     cout_total = sum(e.get("cout_usd", 0) for e in entrees)

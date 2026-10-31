@@ -1,8 +1,9 @@
 "use strict";
 
-// Lightweight Charts affiche les heures en UTC : on décale tout à l'heure locale.
-const DECALAGE = -new Date().getTimezoneOffset() * 60;
-const loc = (t) => t + DECALAGE;
+// Lightweight Charts affiche les heures en UTC : on décale chaque instant à l'heure locale de cet instant
+// (le décalage change avec l'heure d'été, il est donc calculé pour chaque bougie).
+const loc = (t) => t - new Date(t * 1000).getTimezoneOffset() * 60;
+const utc = (t) => t + new Date(t * 1000).getTimezoneOffset() * 60;
 
 const $ = (id) => document.getElementById(id);
 const fmt = (x, d = 2) => x == null ? "–" : Number(x).toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -14,7 +15,6 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const qte = (q) => fmt(q, q % 1 ? 6 : 0);
 const heure = (iso) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const quand = (iso) => new Date(iso).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
-const CAPITAL_DEPART = 100000;
 
 const etat = { ticker: null, tf: "15Min", reglages: null, robot: null, compte: null, bougies: [], prevision: null,
                journal: [], prixLignes: [], watch: {}, progression: {}, historique: null };
@@ -118,7 +118,9 @@ function cadrer() {
 
 async function chargerBougies() {
   if (!etat.ticker || prefs.vue !== "complete") return;
-  const brutes = await get(`/api/bougies?ticker=${encodeURIComponent(etat.ticker)}&tf=${etat.tf}`);
+  const ticker = etat.ticker, tf = etat.tf;
+  const brutes = await get(`/api/bougies?ticker=${encodeURIComponent(ticker)}&tf=${tf}`);
+  if (ticker !== etat.ticker || tf !== etat.tf) return;  // l'utilisateur a changé de graphique entre-temps
   etat.bougies = brutes.map((b) => ({ ...b, time: loc(b.time) }));
   bougies.setData(etat.bougies);
   volume.setData(etat.bougies.map((b) => ({ time: b.time, value: b.volume, color: b.close >= b.open ? "rgba(38,166,154,.35)" : "rgba(239,83,80,.35)" })));
@@ -134,7 +136,7 @@ function ligne(prix, couleur, titre, style = 2) {
   etat.prixLignes.push(bougies.createPriceLine({ price: prix, color: couleur, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title: titre }));
 }
 function joursApres(t, n, crypto) {
-  const out = []; let d = new Date((t - DECALAGE) * 1000);
+  const out = []; let d = new Date(utc(t) * 1000);
   while (out.length < n) {
     d = new Date(d.getTime() + 86400000);
     const j = d.getUTCDay();
@@ -163,9 +165,11 @@ function dessinerCone() {
 const NOTE_COURTE = { Buy: "Achat", Overweight: "Renf.", Hold: "Garder", Underweight: "Allég.", Sell: "Vente" };
 async function dessinerMarqueurs() {
   if (!etat.bougies.length) return;
-  const m = [];
+  const ticker = etat.ticker, m = [];
   try {
-    for (const o of await get(`/api/ordres?ticker=${encodeURIComponent(etat.ticker)}`)) {
+    const ordres = await get(`/api/ordres?ticker=${encodeURIComponent(ticker)}`);
+    if (ticker !== etat.ticker) return;
+    for (const o of ordres) {
       const t = barreAvant(loc(o.time)); if (t == null) continue;
       const achat = o.cote === "buy";
       m.push({ time: t, position: achat ? "belowBar" : "aboveBar", color: achat ? "#26A69A" : "#EF5350",
@@ -257,7 +261,7 @@ $("mode").addEventListener("click", async () => {
 
 async function majCompte() {
   const c = await get("/api/compte"); etat.compte = c;
-  const profit = c.capital - CAPITAL_DEPART;
+  const profit = c.capital - (etat.reglages?.capital_depart ?? 100000);
   $("k-capital").textContent = usd(c.capital);
   $("k-jour").innerHTML = `<span class="${cls(c.jour_pct)}">${pct(c.jour_pct)}</span>`;
   $("k-total").innerHTML = `<span class="${cls(c.total_pct)}">${pct(c.total_pct)}</span>`;
@@ -456,6 +460,35 @@ async function majPerfSimple() {
   graphePerfSimple = graphePerfSimple || creerPerf($("s-perf")); remplirPerf(graphePerfSimple, h);
 }
 
+// ---------------------------------------------------------------- historique (base SQLite)
+
+function rendreHistorique(h) {
+  const mois = (m) => new Date(`${m}-01T12:00:00`).toLocaleDateString("fr-FR", { month: "long", year: "numeric" });
+  const lignesMois = h.par_mois.length ? h.par_mois.slice().reverse().map((m) =>
+    `<tr><td>${esc(mois(m.mois))}</td><td class="${cls(m.profit)}">${usdSigne(m.profit, 0)}</td><td class="${cls(m.pct)}">${pct(m.pct)}</td><td class="muted">${usd(m.cout_api)}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="muted">Se remplit dès le premier jour suivi.</td></tr>`;
+  const lignesTicker = h.par_ticker.length ? h.par_ticker.map((t) =>
+    `<tr><td>${esc(t.ticker)}</td><td class="${cls(t.realise)}">${usdSigne(t.realise, 0)}</td><td class="${cls(t.latent)}">${usdSigne(t.latent, 0)}</td><td class="muted">${t.achats}/${t.ventes}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="muted">Aucun ordre exécuté pour l'instant.</td></tr>`;
+  const d = h.decisions || {}, ex = h.exaone || {};
+  const exTxt = ex.verifiees
+    ? `<div class="h-chiffre">${ex.direction_juste_pct != null ? fmt(ex.direction_juste_pct * 100, 0) + " %" : "–"}</div>
+       <p class="h-note">de bonnes directions sur ${ex.avec_signal} prévision(s) avec un signal net. Prix final dans la fourchette 80 % : ${fmt(ex.dans_fourchette_pct * 100, 0)} % des fois (idéal : 80 %), sur ${ex.verifiees} prévision(s) vérifiée(s).</p>`
+    : `<div class="h-chiffre muted">–</div><p class="h-note">Chaque prévision est vérifiée automatiquement 5 jours de bourse après la décision.</p>`;
+  return `
+    <div class="h-bloc"><h3>Profit par mois</h3><table><tr><td class="muted">Mois</td><td class="muted">Profit</td><td class="muted">%</td><td class="muted">API</td></tr>${lignesMois}</table></div>
+    <div class="h-bloc"><h3>Par ticker</h3><table><tr><td class="muted">Ticker</td><td class="muted">Réalisé</td><td class="muted">Latent</td><td class="muted">Achats/ventes</td></tr>${lignesTicker}</table></div>
+    <div class="h-bloc"><h3>Décisions du robot</h3><div class="h-chiffre">${d.total || 0}</div>
+      <p class="h-note">${d.ACHAT || 0} achat(s), ${d.VENTE || 0} vente(s), ${d.RIEN || 0} sans ordre · ${d.statut_envoyé || 0} envoyée(s), ${d["statut_simulé"] || 0} simulée(s), ${(d["statut_bloqué"] || 0) + (d.statut_erreur || 0)} bloquée(s) ou en erreur. Coût API total : ${usd(h.cout_total)}.</p></div>
+    <div class="h-bloc"><h3>EXAONE avait-il raison ?</h3>${exTxt}</div>`;
+}
+async function majStats() {
+  const h = await get("/api/stats");
+  const html = rendreHistorique(h);
+  $("historique").innerHTML = html; $("s-historique").innerHTML = html;
+  $("s-hist-depuis").textContent = h.premier_jour ? `suivi depuis le ${new Date(h.premier_jour + "T12:00:00").toLocaleDateString("fr-FR")}` : "";
+}
+
 // ---------------------------------------------------------------- navigation et affichage
 
 async function choisir(t) {
@@ -541,6 +574,7 @@ appliquerPrefs();
   boucle(majJournal, 15000);
   boucle(majReglages, 30000);
   boucle(majHorloge, 30000);
+  boucle(majStats, 60000);
   boucle(majWatchlist, 2000);
   setInterval(majBadgeLive, 1000);
   boucle(chargerBougies, 15000);

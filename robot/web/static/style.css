@@ -170,6 +170,15 @@ body.disp-droite .terminal .term { flex: 1; height: auto; min-height: 0; }
 .badge.bloqué, .badge.erreur { color: var(--down); border-color: rgba(239,83,80,.45); }
 .vide { text-align: center; color: var(--muted); padding: 18px; }
 .perf { height: 260px; }
+.historique { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; padding: 10px 12px; }
+.h-bloc { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.h-bloc h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.h-bloc table { width: 100%; border-collapse: collapse; font: 13px var(--f-mono); font-variant-numeric: tabular-nums; }
+.h-bloc td { padding: 4px 0; border-top: 1px solid var(--line); }
+.h-bloc td:not(:first-child):not([colspan]) { text-align: right; }
+.h-bloc tr:first-child td { border-top: 0; }
+.h-chiffre { font: 700 22px var(--f-mono); }
+.h-note { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
 .reglages { margin: 0; padding: 8px 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 24px; font-size: 13px; }
 .reglages div { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); padding: 4px 0; }
 .reglages dt { color: var(--muted); } .reglages dd { margin: 0; font-family: var(--f-mono); }

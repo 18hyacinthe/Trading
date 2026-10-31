@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import msvcrt
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
-from robot import config, journal, progression
+from robot import config, db, journal, marche, progression
 from robot.analyse import noter
 from robot.compte import client, lire_compte
 from robot.execution import Resultat, executer
@@ -50,6 +52,41 @@ def _marquer(groupe: str, jour: str) -> None:
     (ETAT / f"dernier_passage_{groupe}.txt").write_text(jour)
 
 
+class PassageEnCours(RuntimeError):
+    pass
+
+
+def verrou_unique():
+    """Un seul passage à la fois sur ce PC (Planificateur et bouton « Analyser » compris).
+
+    Le fichier reste verrouillé tant que le processus vit ; Windows le libère tout seul s'il s'arrête.
+    """
+    ETAT.mkdir(parents=True, exist_ok=True)
+    f = open(ETAT / "robot.lock", "a+")  # noqa: SIM115 (gardé ouvert pendant tout le passage)
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        f.close()
+        raise PassageEnCours("un autre passage du robot est déjà en cours") from None
+    return f
+
+
+@dataclass
+class NiveauxDuJour:
+    """La prévision EXAONE recalée sur le prix en direct : stop et objectif gardent leur écart en %."""
+    last_price: float
+    q10: float
+    q90: float
+    prob_up: float
+
+
+def recaler(fc, prix_direct: float | None) -> NiveauxDuJour:
+    if not prix_direct:
+        return NiveauxDuJour(fc.last_price, fc.q10, fc.q90, fc.prob_up)
+    k = prix_direct / fc.last_price
+    return NiveauxDuJour(prix_direct, fc.q10 * k, fc.q90 * k, fc.prob_up)
+
+
 def groupes_a_traiter(clock, maintenant_utc: datetime) -> set[str]:
     """Quels groupes (actions, crypto) sont dans leur fenêtre maintenant."""
     groupes = set()
@@ -62,19 +99,27 @@ def groupes_a_traiter(clock, maintenant_utc: datetime) -> set[str]:
     return groupes
 
 
-def traiter(ticker: str, jour, tc, r: config.Reglages) -> None:
+def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = None) -> None:
     progression.debut_ticker(ticker, "Prévision EXAONE")
     compte = lire_compte(tc, r)
     fc = forecast(ticker, jour, r.forecast_horizon)
+    try:
+        direct = marche.prix_actuel(ticker)
+    except Exception:
+        direct = None
+    if fc.as_of != jour.isoformat():
+        log.info("%s : dernière clôture Yahoo au %s, prix en direct Alpaca %s", ticker, fc.as_of, direct)
+    niveaux = recaler(fc, direct)  # entrée au prix réel, pas à la clôture de la veille
     progression.etape("Analyse par l'équipe d'agents")
     detenue = compte.positions[ticker].qty if ticker in compte.positions else 0.0
     cout, rapport = 0.0, ""
 
     achat = journal.dernier_achat(ticker) if est_crypto(ticker) and detenue else None
-    if achat and achat.get("objectif") and fc.last_price >= achat["objectif"]:
+    if achat and achat.get("objectif") and niveaux.last_price >= achat["objectif"]:
         # Alpaca ne pose pas d'objectif sur la crypto : le robot le contrôle lui-même
-        p = Proposition(ticker, "Objectif atteint", "VENTE", detenue, fc.last_price,
-                        raisons=[f"Prix {fc.last_price:,.2f} ≥ objectif {achat['objectif']:,.2f} : on encaisse."])
+        p = Proposition(ticker, "Objectif atteint", "VENTE", detenue, niveaux.last_price,
+                        raisons=[f"Prix {niveaux.last_price:,.2f} ≥ objectif {achat['objectif']:,.2f} : on encaisse."],
+                        stop_actuel=compte.positions[ticker].stop, objectif_actuel=compte.positions[ticker].objectif)
     else:
         try:
             a = noter(ticker, jour, r)
@@ -82,7 +127,7 @@ def traiter(ticker: str, jour, tc, r: config.Reglages) -> None:
         except Exception as exc:
             log.exception("%s : analyse TradingAgents en échec", ticker)
             note = f"REVIEW (erreur : {exc.__class__.__name__})"
-        p = proposer(ticker, note, fc, compte, r)
+        p = proposer(ticker, note, niveaux, compte, r)
 
     progression.etape("Ordre chiffré et garde-fous")
     controles = verifier(p, compte, r)
@@ -99,7 +144,7 @@ def traiter(ticker: str, jour, tc, r: config.Reglages) -> None:
 
     log.info("%s · note %s → %s %s · %s %s", ticker, p.note, p.action,
              f"{p.qty:g}" if p.qty else "", res.statut, res.detail)
-    progression.fin_ticker(ticker, f"{p.note} → {p.action}{f' {p.qty:g}' if p.qty else ''} · {res.statut}")
+    # le journal d'abord : un ordre envoyé doit toujours être noté, avec son stop et son objectif
     journal.ecrire({
         "jour": jour.isoformat(), "ticker": ticker, "note": p.note,
         "prevision": {"prix": fc.last_price, "mediane": fc.median, "q05": fc.q05, "q10": fc.q10,
@@ -108,7 +153,8 @@ def traiter(ticker: str, jour, tc, r: config.Reglages) -> None:
         "raisons": p.raisons, "controles": controles, "dry_run": r.dry_run,
         "statut": res.statut, "ordres": res.ordres, "detail": res.detail,
         "cout_usd": round(cout, 4), "rapport": rapport,
-    })
+    }, passage_id)
+    progression.fin_ticker(ticker, f"{p.note} → {p.action}{f' {p.qty:g}' if p.qty else ''} · {res.statut}")
 
 
 def main() -> None:
@@ -125,14 +171,29 @@ def main() -> None:
     if r.arret_urgence:
         log.warning("ARRET_URGENCE=true : le robot ne fait rien.")
         return
+    try:
+        verrou = verrou_unique()  # noqa: F841 (libéré à la fin du processus)
+    except PassageEnCours as exc:
+        log.warning("%s : celui-ci s'arrête.", exc)
+        return
     tc = client(r)
     tickers = tuple(t.strip().upper() for t in args.tickers.split(",")) if args.tickers else r.tickers
+    horloge = tc.get_clock()
 
     if args.forcer:
-        groupes = {"actions", "crypto"}
+        groupes = {"crypto"} | ({"actions"} if horloge.is_open else set())
+        ignores = [t for t in tickers if not est_crypto(t) and "actions" not in groupes]
+        if ignores:
+            log.info("Bourse de New York fermée : %s ignoré(s), aucun ordre ne pourrait partir.", ", ".join(ignores))
     else:
-        groupes = {g for g in groupes_a_traiter(tc.get_clock(), maintenant) if not _deja_fait(g, jour.isoformat())}
+        groupes = {g for g in groupes_a_traiter(horloge, maintenant) if not _deja_fait(g, jour.isoformat())}
     a_faire = [t for t in tickers if ("crypto" if est_crypto(t) else "actions") in groupes]
+    if not args.forcer:
+        # un ticker déjà analysé aujourd'hui (bouton « Analyser ») n'est pas repayé
+        deja = db.deja_analyses(jour.isoformat())
+        if deja & set(a_faire):
+            log.info("Déjà analysé(s) aujourd'hui : %s", ", ".join(sorted(deja & set(a_faire))))
+        a_faire = [t for t in a_faire if t not in deja]
     if not a_faire:
         return
 
@@ -141,14 +202,23 @@ def main() -> None:
         # marqué dès le départ : un passage long ne doit pas être relancé 30 min plus tard
         for g in groupes:
             _marquer(g, jour.isoformat())
+    db.importer_journal()  # ne recopie que les décisions encore absentes de la base
+    passage_id = db.debut_passage(a_faire, r.dry_run, r.variante)
     progression.debut_passage(a_faire, r.dry_run)
+    erreurs = 0
     for t in a_faire:
         try:
-            traiter(t, jour, tc, r)
+            traiter(t, jour, tc, r, passage_id)
         except Exception:
+            erreurs += 1
             log.exception("%s : passage en échec", t)
             progression.fin_ticker(t, "erreur (voir le log)")
     progression.fin_passage()
+    db.fin_passage(passage_id, "fini" if not erreurs else f"fini, {erreurs} erreur(s)")
+    try:
+        db.synchroniser(tc, r.tickers)
+    except Exception:
+        log.exception("Synchronisation de l'historique Alpaca en échec")
 
     from robot.tableau_de_bord import generer
     chemin = generer(tc, r)

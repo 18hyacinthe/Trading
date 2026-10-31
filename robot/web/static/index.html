@@ -84,6 +84,10 @@
       <div id="s-decisions" class="s-liste"></div>
     </div>
   </section>
+  <section class="panel">
+    <div class="panel-titre">Historique <span class="muted" id="s-hist-depuis"></span></div>
+    <div class="historique" id="s-historique"><p class="vide">Chargement…</p></div>
+  </section>
   <p class="muted note-bas">Le robot décide, place les ordres avec stop et objectif, et prend ses profits tout seul. Ton rôle : le démarrer et l'arrêter. Compte test Alpaca, argent fictif.</p>
 </main>
 
@@ -146,6 +150,7 @@
       <button type="button" class="on" data-tab="positions">Positions</button>
       <button type="button" data-tab="decisions">Décisions</button>
       <button type="button" data-tab="perf">Performance</button>
+      <button type="button" data-tab="historique">Historique</button>
       <button type="button" data-tab="reglages">Réglages</button>
     </div>
     <div class="tab" id="tab-positions"><div class="tbl"><table>
@@ -159,6 +164,7 @@
       <div id="perf" class="perf"></div>
       <p class="muted" id="perf-vide" hidden>La courbe se remplit jour après jour : Alpaca enregistre une valeur du compte par jour.</p>
     </div>
+    <div class="tab" id="tab-historique" hidden><div class="historique" id="historique"><p class="vide">Chargement de l'historique…</p></div></div>
     <div class="tab" id="tab-reglages" hidden><dl class="reglages" id="reglages"></dl>
       <p class="muted petit">Pour changer les limites ou les tickers : fichier <code>.env</code> (voir le README).</p></div>
   </section>

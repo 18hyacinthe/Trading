@@ -1,4 +1,8 @@
-"""Journal des décisions : une ligne JSON par ticker et par jour, dans resultats/journal.jsonl."""
+"""Journal des décisions.
+
+La source de vérité est la base SQLite (robot/db.py). Chaque décision est aussi
+ajoutée à resultats/journal.jsonl, en copie de secours lisible au Bloc-notes.
+"""
 
 from __future__ import annotations
 
@@ -7,31 +11,28 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
+from robot import db
 from robot.config import ROOT
 
 JOURNAL = ROOT / "resultats" / "journal.jsonl"
 
 
-def ecrire(entree: dict, chemin: Path = JOURNAL) -> None:
-    chemin.parent.mkdir(parents=True, exist_ok=True)
+def ecrire(entree: dict, passage_id: int | None = None, chemin: Path = JOURNAL) -> None:
     entree = {"horodatage": datetime.now().isoformat(timespec="seconds"), **entree}
+    entree = json.loads(json.dumps(entree, ensure_ascii=False, default=_serialiser))
+    db.ajouter_decision(entree, passage_id)
+    chemin.parent.mkdir(parents=True, exist_ok=True)
     with chemin.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entree, ensure_ascii=False, default=_serialiser) + "\n")
+        f.write(json.dumps(entree, ensure_ascii=False) + "\n")
 
 
-def lire(chemin: Path = JOURNAL) -> list[dict]:
-    if not chemin.exists():
-        return []
-    with chemin.open(encoding="utf-8") as f:
-        return [json.loads(ligne) for ligne in f if ligne.strip()]
+def lire(n: int = 100_000) -> list[dict]:
+    """Les décisions, de la plus ancienne à la plus récente."""
+    return list(reversed(db.decisions(n)))
 
 
-def dernier_achat(ticker: str, chemin: Path = JOURNAL) -> dict | None:
-    """Le dernier achat envoyé pour ce ticker : il porte le stop et l'objectif en cours."""
-    for e in reversed(lire(chemin)):
-        if e.get("ticker") == ticker and e.get("action") == "ACHAT" and e.get("statut") == "envoyé":
-            return e
-    return None
+def dernier_achat(ticker: str) -> dict | None:
+    return db.dernier_achat(ticker)
 
 
 def _serialiser(obj):

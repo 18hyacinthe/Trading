@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime
 from typing import Any
 
@@ -50,11 +51,24 @@ def _lire() -> dict:
 
 
 def _ecrire(etat: dict) -> None:
-    FICHIER.parent.mkdir(parents=True, exist_ok=True)
-    etat["maj"] = _maintenant()
-    tmp = FICHIER.with_suffix(".tmp")
-    tmp.write_text(json.dumps(etat, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(FICHIER)
+    """Écrit l'avancement ; ne lève jamais d'erreur : l'affichage ne doit pas gêner le robot.
+
+    Sous Windows, remplacer le fichier échoue s'il est lu au même instant par le tableau de bord :
+    on réessaie quelques fois, puis on abandonne cette mise à jour.
+    """
+    try:
+        FICHIER.parent.mkdir(parents=True, exist_ok=True)
+        etat["maj"] = _maintenant()
+        tmp = FICHIER.with_suffix(".tmp")
+        tmp.write_text(json.dumps(etat, ensure_ascii=False), encoding="utf-8")
+        for _ in range(10):
+            try:
+                tmp.replace(FICHIER)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+    except OSError:
+        pass
 
 
 def _agents_vides() -> list[dict]:
