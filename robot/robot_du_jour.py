@@ -218,7 +218,11 @@ def main() -> None:
     else:
         groupes = {g for g in groupes_a_traiter(horloge, maintenant) if not _deja_fait(g, jour.isoformat())}
     a_faire = [t for t in tickers if ("crypto" if est_crypto(t) else "actions") in groupes]
-    if not args.forcer:
+    if not args.forcer and a_faire:
+        # marqué dès le départ : un passage long ne doit pas être relancé 30 min plus tard,
+        # et un groupe dont tout est déjà analysé ne doit pas être retenté à chaque déclenchement
+        for g in groupes:
+            _marquer(g, jour.isoformat())
         # un ticker déjà analysé aujourd'hui (bouton « Analyser ») n'est pas repayé
         deja = db.deja_analyses(jour.isoformat())
         if deja & set(a_faire):
@@ -228,10 +232,6 @@ def main() -> None:
         return
 
     log.info("Passage du %s · %s · DRY_RUN=%s · variante %s", jour, ", ".join(a_faire), r.dry_run, r.variante)
-    if not args.forcer:
-        # marqué dès le départ : un passage long ne doit pas être relancé 30 min plus tard
-        for g in groupes:
-            _marquer(g, jour.isoformat())
     db.importer_journal()  # ne recopie que les décisions encore absentes de la base
     passage_id = db.debut_passage(a_faire, r.dry_run, r.variante)
     progression.debut_passage(a_faire, r.dry_run)

@@ -342,8 +342,13 @@ def robot_etat():
 
         maintenant = datetime.now(UTC)
         jour = maintenant.astimezone(NY).date().isoformat()
-        fait = lambda g: (ETAT / f"dernier_passage_{g}.txt").exists() and (  # noqa: E731
-            ETAT / f"dernier_passage_{g}.txt").read_text().strip() == jour
+        analyses = db.deja_analyses(jour)
+
+        def fait(groupe: str) -> bool:
+            # passage du jour marqué, ou tous les tickers du groupe déjà analysés aujourd'hui (bouton « Analyser »)
+            f = ETAT / f"dernier_passage_{groupe}.txt"
+            membres = [t for t in rr.tickers if est_crypto(t) == (groupe == "crypto")]
+            return (f.exists() and f.read_text().strip() == jour) or bool(membres and set(membres) <= analyses)
         quand, pour = prochain_passage(cache("horloge-brute", 30, tc.get_clock), maintenant, fait("actions"),
                                        fait("crypto"), any(est_crypto(t) for t in rr.tickers))
         prochain = quand.isoformat()
