@@ -101,6 +101,8 @@ body.disp-droite .terminal .term { flex: 1; height: auto; min-height: 0; }
 .titre b { font: 700 18px var(--f-mono); }
 .titre .prix { font: 600 18px var(--f-mono); font-variant-numeric: tabular-nums; }
 .titre .var { font: 600 13px var(--f-mono); }
+.c-live { align-self: center; }
+.c-live.on i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--up); margin-right: 6px; animation: pulse 1.2s infinite; }
 .outils { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .tog { font-size: 12px; color: var(--muted); display: inline-flex; gap: 5px; align-items: center; cursor: pointer; }
 .btn-analyser { background: var(--accent); border: 0; color: #fff; font-weight: 600; font-size: 12px; padding: 6px 12px; border-radius: 6px; cursor: pointer; }

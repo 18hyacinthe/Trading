@@ -180,11 +180,26 @@ async function dessinerMarqueurs() {
   m.sort((a, b) => a.time - b.time);
   bougies.setMarkers(m);
 }
+const DUREE_TF = { "1Min": 60, "5Min": 300, "15Min": 900, "1H": 3600 };
 function majDerniereBougie(prix) {
+  // chaque cours reçu met à jour la bougie en cours, ou ouvre la suivante quand sa période commence
   const d = etat.bougies; if (!d.length || prix == null) return;
-  const b = d[d.length - 1];
+  let b = d[d.length - 1];
+  const duree = DUREE_TF[etat.tf];
+  if (duree && marcheOuvert(etat.ticker)) {
+    const debut = loc(Math.floor(Date.now() / 1000 / duree) * duree);
+    if (debut > b.time) { b = { time: debut, open: prix, high: prix, low: prix, close: prix, volume: 0 }; d.push(b); }
+  }
   b.close = prix; b.high = Math.max(b.high, prix); b.low = Math.min(b.low, prix);
   bougies.update(b);
+}
+function marcheOuvert(t) { return !!t && (t.includes("/") || !!etat.horloge?.ouvert); }
+function majBadgeLive() {
+  const el = $("c-live"); if (!el || !etat.ticker) return;
+  const age = etat.dernierCours ? Math.round((Date.now() - etat.dernierCours) / 1000) : null;
+  if (!enLigne) { el.className = "pill c-live ko"; el.textContent = "Hors ligne"; }
+  else if (marcheOuvert(etat.ticker)) { el.className = "pill c-live ok on"; el.innerHTML = `<i></i>LIVE${age != null ? ` · ${age} s` : ""}`; }
+  else { el.className = "pill c-live"; el.textContent = "Marché fermé · dernier cours"; }
 }
 
 // ---------------------------------------------------------------- robot : démarrer, arrêter, mode
@@ -278,7 +293,7 @@ async function majReglages() {
 }
 
 async function majHorloge() {
-  const h = await get("/api/horloge"); const m = $("marche");
+  const h = await get("/api/horloge"); etat.horloge = h; const m = $("marche");
   const dans = (iso) => { const s = Math.max(0, (new Date(iso) - Date.now()) / 1000); const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60); return hh >= 24 ? `${Math.floor(hh / 24)} j ${hh % 24} h` : `${hh} h ${String(mm).padStart(2, "0")}`; };
   if (h.ouvert) { m.textContent = `NYSE ouvert · clôture dans ${dans(h.prochaine_cloture)}`; m.className = "pill ok"; }
   else { m.textContent = `NYSE fermé · ouvre dans ${dans(h.prochaine_ouverture)}`; m.className = "pill"; }
@@ -313,6 +328,7 @@ async function majWatchlist() {
     }
   }
   $("w-maj").textContent = new Date().toLocaleTimeString("fr-FR");
+  etat.dernierCours = Date.now(); majBadgeLive();
 }
 
 // ---------------------------------------------------------------- EXAONE, décisions
@@ -525,7 +541,8 @@ appliquerPrefs();
   boucle(majJournal, 15000);
   boucle(majReglages, 30000);
   boucle(majHorloge, 30000);
-  boucle(majWatchlist, 3000);
+  boucle(majWatchlist, 2000);
+  setInterval(majBadgeLive, 1000);
   boucle(chargerBougies, 15000);
   boucle(() => (prefs.vue === "simple" ? majPerfSimple() : Promise.resolve()), 300000);
 })();

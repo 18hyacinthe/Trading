@@ -40,7 +40,7 @@ LOGS = config.ROOT / "resultats" / "logs"
 MARCHES = ("SPY", "QQQ", "GLD")  # repères affichés dans la watchlist, jamais tradés
 
 UNITES = {"Min": TimeFrameUnit.Minute, "H": TimeFrameUnit.Hour, "D": TimeFrameUnit.Day}
-TIMEFRAMES = {"5Min": (5, "Min", 4), "15Min": (15, "Min", 10), "1H": (1, "H", 30), "1D": (1, "D", 500)}
+TIMEFRAMES = {"1Min": (1, "Min", 1), "5Min": (5, "Min", 4), "15Min": (15, "Min", 10), "1H": (1, "H", 30), "1D": (1, "D", 500)}
 
 app = FastAPI(title="Robot de trading")
 r = config.charger()
@@ -118,6 +118,18 @@ def horloge():
 
 # --- Cours ------------------------------------------------------------------------
 
+def _dernier_prix(s) -> float:
+    """Le prix le plus récent : le dernier échange, ou le milieu de la cotation s'il est plus frais.
+
+    La crypto s'échange par à-coups sur Alpaca (parfois rien pendant des minutes),
+    alors que la meilleure offre et la meilleure demande bougent en continu.
+    """
+    t, q = s.latest_trade, s.latest_quote
+    if q and q.bid_price and q.ask_price and q.timestamp > t.timestamp:
+        return (float(q.bid_price) + float(q.ask_price)) / 2
+    return float(t.price)
+
+
 @app.get("/api/watchlist")
 def watchlist():
     def calcul():
@@ -134,12 +146,12 @@ def watchlist():
             if not s or not s.latest_trade:
                 lignes.append({"ticker": t, "prix": None, "var": None, "suivi": t in r.tickers})
                 continue
-            prix = float(s.latest_trade.price)
+            prix = _dernier_prix(s)
             ref = s.previous_daily_bar.close if s.previous_daily_bar else None
             lignes.append({"ticker": t, "prix": prix, "var": (prix / ref - 1) if ref else None,
                            "suivi": t in r.tickers, "crypto": est_crypto(t)})
         return lignes
-    return cache("watchlist", 3, calcul)
+    return cache("watchlist", 1.5, calcul)
 
 
 @app.get("/api/bougies")
