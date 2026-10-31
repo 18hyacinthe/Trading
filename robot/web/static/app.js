@@ -107,17 +107,41 @@ const bougies = graphe.addCandlestickSeries({ upColor: "#26A69A", downColor: "#E
 const volume = graphe.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "", lastValueVisible: false, priceLineVisible: false });
 volume.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
 const ligneOpts = { lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
-const ema9 = graphe.addLineSeries({ ...ligneOpts, color: "#F0B429" });
-const ema21 = graphe.addLineSeries({ ...ligneOpts, color: "#A78BFA" });
+// ruban d'EMA, du plus rapide au plus lent
+const RUBAN = [[9, "#26A69A"], [13, "#3fb6c2"], [21, "#4C8DFF"], [34, "#7b8cff"], [55, "#A78BFA"]];
+const ruban = RUBAN.map(([, c]) => graphe.addLineSeries({ ...ligneOpts, color: c, lineWidth: 1.2 }));
 const coneOpts = { color: "#4C8DFF", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false };
 const coneHaut = graphe.addLineSeries({ ...coneOpts, title: "q90" });
 const coneMed = graphe.addLineSeries({ ...coneOpts, lineStyle: 0, lineWidth: 2, title: "médiane" });
 const coneBas = graphe.addLineSeries({ ...coneOpts, title: "q10" });
-new ResizeObserver(() => graphe.applyOptions({ width: $("chart").clientWidth, height: $("chart").clientHeight })).observe($("chart"));
+new ResizeObserver(() => {
+  graphe.applyOptions({ width: $("chart").clientWidth, height: $("chart").clientHeight });
+  if (etat.cadrerEnAttente && $("chart").clientWidth) cadrer();
+}).observe($("chart"));
 
 function ema(data, n) {
   const k = 2 / (n + 1); let prec = null;
   return data.map((b) => { prec = prec == null ? b.close : b.close * k + prec * (1 - k); return { time: b.time, value: prec }; });
+}
+function rsi(data, n = 14) {
+  // RSI de Wilder sur les clôtures
+  if (data.length <= n) return null;
+  let gain = 0, perte = 0;
+  for (let i = 1; i <= n; i++) { const d = data[i].close - data[i - 1].close; if (d > 0) gain += d; else perte -= d; }
+  gain /= n; perte /= n;
+  for (let i = n + 1; i < data.length; i++) {
+    const d = data[i].close - data[i - 1].close;
+    gain = (gain * (n - 1) + Math.max(d, 0)) / n; perte = (perte * (n - 1) + Math.max(-d, 0)) / n;
+  }
+  return perte === 0 ? 100 : 100 - 100 / (1 + gain / perte);
+}
+function zonesVolume(data, nb = 3, cases = 30) {
+  // les prix où il s'est le plus échangé sur les bougies affichées (profil de volume)
+  const d = data.slice(-150); if (d.length < 20) return [];
+  const bas = Math.min(...d.map((b) => b.low)), haut = Math.max(...d.map((b) => b.high)), pas = (haut - bas) / cases || 1;
+  const vol = new Array(cases).fill(0);
+  for (const b of d) { const i = Math.min(cases - 1, Math.floor(((b.high + b.low) / 2 - bas) / pas)); vol[i] += b.volume || 0; }
+  return vol.map((v, i) => ({ v, prix: bas + pas * (i + 0.5) })).sort((a, b) => b.v - a.v).slice(0, nb).filter((z) => z.v > 0);
 }
 function barreAvant(t) {
   const d = etat.bougies; if (!d.length || t < d[0].time) return null;
@@ -127,6 +151,11 @@ function barreAvant(t) {
 }
 function cadrer() {
   const n = etat.bougies.length; if (!n) return;
+  // graphique encore caché (passage de la vue simple à la vue complète) : on attend qu'il ait sa largeur
+  if (!$("chart").clientWidth) { etat.cadrerEnAttente = true; return; }
+  etat.cadrerEnAttente = false;
+  // le graphique doit connaître sa taille avant le cadrage (sinon il calcule un zoom arrière énorme)
+  graphe.applyOptions({ width: $("chart").clientWidth, height: $("chart").clientHeight });
   graphe.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + (etat.tf === "1D" ? 10 : 4) });
 }
 
@@ -142,12 +171,44 @@ async function chargerBougies() {
 }
 function dessinerEma() {
   const on = $("t-ema").checked;
-  ema9.setData(on ? ema(etat.bougies, 9) : []); ema21.setData(on ? ema(etat.bougies, 21) : []);
+  RUBAN.forEach(([n], i) => ruban[i].setData(on ? ema(etat.bougies, n) : []));
+  majTendance();
 }
+function majTendance() {
+  // tendance et momentum calculés sur les vraies bougies : EMA 9 contre EMA 21, pente de l'EMA 21, RSI 14
+  const d = etat.bougies, boite = $("c-tendance");
+  if (d.length < 30) { boite.hidden = true; return; }
+  const e9 = ema(d, 9), e21 = ema(d, 21), r = rsi(d);
+  const ecart = e9.at(-1).value - e21.at(-1).value, pente = e21.at(-1).value - e21.at(-6).value;
+  const sens = ecart > 0 && pente > 0 ? "haussier" : ecart < 0 && pente < 0 ? "baissier" : "neutre";
+  const fort = r != null && ((sens === "haussier" && r >= 55) || (sens === "baissier" && r <= 45));
+  $("t-tend").textContent = { haussier: "Haussière", baissier: "Baissière", neutre: "Indécise" }[sens];
+  $("t-mom").textContent = sens === "neutre" ? "Neutre" : fort ? "Fort" : "Faible";
+  boite.className = `c-tendance ${sens}`; boite.hidden = false;
+  etat.rsi = r;
+}
+function majLegendes(bougie) {
+  // légende du haut : OHLC de la bougie survolée (sinon la dernière) et valeurs des indicateurs
+  const d = etat.bougies; const b = bougie || d.at(-1); if (!b) return;
+  const i = d.findIndex((x) => x.time === b.time), prec = i > 0 ? d[i - 1].close : b.open;
+  const v = b.close / prec - 1, dec = b.close < 10 ? 4 : 2;
+  $("c-ohlc").innerHTML = `O <b>${fmt(b.open, dec)}</b> H <b>${fmt(b.high, dec)}</b> B <b>${fmt(b.low, dec)}</b> C <b>${fmt(b.close, dec)}</b> <span class="${cls(v)}">${pct(v)}</span>`;
+  const e = RUBAN.map(([n]) => ema(d, n).at(-1)?.value);
+  $("l-ema").innerHTML = e.every((x) => x != null) ? `<span class="${e[0] > e[4] ? "up" : "down"}">${fmt(e[0], dec)}</span> / ${fmt(e[4], dec)}` : "–";
+  const r = etat.rsi ?? rsi(d);
+  $("l-rsi").innerHTML = r == null ? "–" : `<span class="${r >= 70 ? "down" : r <= 30 ? "up" : ""}">${fmt(r, 1)}</span>${r >= 70 ? " suracheté" : r <= 30 ? " survendu" : ""}`;
+  $("l-zones").textContent = (etat.zones || []).map((z) => fmt(z.prix, dec)).join(" · ") || "–";
+  const p = etat.prevision;
+  $("l-exaone").innerHTML = p ? `${p.horizon} j · ${fmt(p.q10, dec)} → ${fmt(p.q90, dec)} · hausse <span class="${p.prob_hausse >= .55 ? "up" : p.prob_hausse < .45 ? "down" : ""}">${fmt(p.prob_hausse * 100, 0)} %</span>` : "–";
+}
+graphe.subscribeCrosshairMove((param) => {
+  const b = param && param.time ? etat.bougies.find((x) => x.time === param.time) : null;
+  majLegendes(b || undefined);
+});
 function viderLignes() { etat.prixLignes.forEach((l) => bougies.removePriceLine(l)); etat.prixLignes = []; }
-function ligne(prix, couleur, titre, style = 2) {
+function ligne(prix, couleur, titre, style = 2, epaisseur = 1) {
   if (prix == null) return;
-  etat.prixLignes.push(bougies.createPriceLine({ price: prix, color: couleur, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title: titre }));
+  etat.prixLignes.push(bougies.createPriceLine({ price: prix, color: couleur, lineWidth: epaisseur, lineStyle: style, axisLabelVisible: true, title: titre }));
 }
 function joursApres(t, n, crypto) {
   const out = []; let d = new Date(utc(t) * 1000);
@@ -160,23 +221,42 @@ function joursApres(t, n, crypto) {
 }
 function dessinerCone() {
   viderLignes();
-  [coneHaut, coneMed, coneBas].forEach((s) => s.setData([]));
+  [coneHaut, coneMed, coneBas].forEach((x) => x.setData([]));
   const p = etat.prevision, d = etat.bougies;
+  // zones de volume : lignes larges et pâles, comme une heatmap
+  etat.zones = $("t-zones").checked ? zonesVolume(d) : [];
+  etat.zones.forEach((z, i) => ligne(z.prix, ["rgba(240,180,41,.55)", "rgba(240,180,41,.38)", "rgba(240,180,41,.25)"][i], "zone vol.", 0, 4));
+  // position ouverte : entrée et gain latent, stop, objectif
   const pos = (etat.compte?.positions || []).find((x) => x.ticker === etat.ticker);
-  if (pos) { ligne(pos.stop, "#EF5350", "Stop"); ligne(pos.objectif, "#26A69A", "Objectif"); }
-  if (!p || !d.length || !$("t-exaone").checked) return;
-  if (etat.tf === "1D") {
-    const der = d[d.length - 1];
-    const futurs = joursApres(der.time, p.horizon, etat.ticker.includes("/"));
-    const serie = (c) => [{ time: der.time, value: der.close }, ...c.map((v, i) => ({ time: futurs[i], value: v }))];
-    coneHaut.setData(serie(p.chemin_q90)); coneMed.setData(serie(p.chemin_median)); coneBas.setData(serie(p.chemin_q10));
+  if (pos) {
+    ligne(pos.prix_achat, "#4C8DFF", `Entrée · PnL ${pct(pos.gain_pct)}`, 0);
+    ligne(pos.stop, "#EF5350", "Stop"); ligne(pos.objectif, "#26A69A", "Objectif");
   } else {
-    ligne(p.q90, "#4C8DFF", `EXAONE q90 ${p.horizon}j`);
-    ligne(p.mediane, "#4C8DFF", "EXAONE médiane", 0);
-    ligne(p.q10, "#4C8DFF", `EXAONE q10 ${p.horizon}j`);
+    // pas de position : les niveaux de la dernière décision d'achat du robot (simulée ou bloquée)
+    const e = etat.journal.find((x) => x.ticker === etat.ticker);
+    if (e && e.action === "ACHAT" && e.statut !== "envoyé") {
+      ligne(e.prix_ref, "#4C8DFF", `Entrée (${e.statut})`, 1);
+      ligne(e.stop, "#EF5350", `Stop (${e.statut})`, 1); ligne(e.objectif, "#26A69A", `Objectif (${e.statut})`, 1);
+    }
   }
+  if (p && d.length && $("t-exaone").checked) {
+    if (etat.tf === "1D") {
+      const der = d[d.length - 1];
+      const futurs = joursApres(der.time, p.horizon, etat.ticker.includes("/"));
+      const serie = (c) => [{ time: der.time, value: der.close }, ...c.map((v, i) => ({ time: futurs[i], value: v }))];
+      coneHaut.setData(serie(p.chemin_q90)); coneMed.setData(serie(p.chemin_median)); coneBas.setData(serie(p.chemin_q10));
+    } else {
+      // en intraday, un niveau à 5 jours trop loin écraserait les bougies : il reste dans la légende
+      const vue = d.slice(-120), haut = Math.max(...vue.map((b) => b.high)), bas = Math.min(...vue.map((b) => b.low));
+      const marge = (haut - bas) * 0.6, proche = (x) => x >= bas - marge && x <= haut + marge;
+      if (proche(p.q90)) ligne(p.q90, "#4C8DFF", `EXAONE q90 ${p.horizon}j`);
+      if (proche(p.mediane)) ligne(p.mediane, "#4C8DFF", "EXAONE médiane", 0);
+      if (proche(p.q10)) ligne(p.q10, "#4C8DFF", `EXAONE q10 ${p.horizon}j`);
+    }
+  }
+  majLegendes();
 }
-const NOTE_COURTE = { Buy: "Achat", Overweight: "Renf.", Hold: "Garder", Underweight: "Allég.", Sell: "Vente" };
+const NOTE_COURTE = { Buy: "Long", Overweight: "Long", Hold: "Garder", Underweight: "Allég.", Sell: "Vente" };
 async function dessinerMarqueurs() {
   if (!etat.bougies.length) return;
   const ticker = etat.ticker, m = [];
@@ -187,13 +267,15 @@ async function dessinerMarqueurs() {
       const t = barreAvant(loc(o.time)); if (t == null) continue;
       const achat = o.cote === "buy";
       m.push({ time: t, position: achat ? "belowBar" : "aboveBar", color: achat ? "#26A69A" : "#EF5350",
-               shape: achat ? "arrowUp" : "arrowDown", text: `${achat ? "Achat" : "Vente"} ${qte(o.qty)}` });
+               shape: achat ? "arrowUp" : "arrowDown", text: `${achat ? "Long" : "Vente"} ${qte(o.qty)} @ ${fmt(o.prix)}` });
     }
   } catch { /* le graphique reste utilisable sans les ordres */ }
   for (const e of etat.journal.filter((x) => x.ticker === etat.ticker)) {
     const t = barreAvant(loc(Math.floor(new Date(e.horodatage).getTime() / 1000))); if (t == null) continue;
-    const couleur = e.action === "ACHAT" ? "#26A69A" : e.action === "VENTE" ? "#EF5350" : "#7C889D";
-    m.push({ time: t, position: "aboveBar", color: couleur, shape: "circle", text: NOTE_COURTE[e.note] || "?" });
+    const suffixe = e.statut === "envoyé" ? "" : ` (${e.statut})`;
+    if (e.action === "ACHAT") m.push({ time: t, position: "belowBar", color: "#26A69A", shape: "arrowUp", text: `Long${suffixe}` });
+    else if (e.action === "VENTE") m.push({ time: t, position: "aboveBar", color: "#EF5350", shape: "arrowDown", text: `Vente${suffixe}` });
+    else m.push({ time: t, position: "aboveBar", color: "#7C889D", shape: "circle", text: NOTE_COURTE[e.note] || "?" });
   }
   m.sort((a, b) => a.time - b.time);
   bougies.setMarkers(m);
@@ -323,16 +405,24 @@ async function majWatchlist() {
   if (prefs.vue !== "complete") return;
   const lignes = await get("/api/watchlist");
   const tb = $("watchlist");
-  if (!tb.dataset.pret) {
-    const rangee = (l) => `<tr data-t="${esc(l.ticker)}"><td>${esc(l.ticker)}</td><td class="px">–</td><td class="vr">–</td></tr>`;
-    tb.innerHTML = lignes.filter((l) => l.suivi).map(rangee).join("") + `<tr class="sep"><td colspan="3">Repères du marché</td></tr>` + lignes.filter((l) => !l.suivi).map(rangee).join("");
+  const signature = lignes.map((l) => l.ticker).join(",");
+  if (tb.dataset.signature !== signature) {
+    // une section par groupe : tes tickers, crypto, devises, indices et matières premières
+    let html = "", section = null;
+    for (const l of lignes) {
+      if (l.section !== section) { section = l.section; html += `<tr class="sep"><td colspan="3">${esc(section)}</td></tr>`; }
+      const nom = l.nom && l.nom !== l.ticker ? `<small>${esc(l.nom)}</small>` : "";
+      html += `<tr data-t="${esc(l.ticker)}"><td><span class="wl-sym">${esc(l.ticker)}</span>${nom}</td><td class="px">–</td><td class="vr">–</td></tr>`;
+    }
+    tb.innerHTML = html;
     tb.querySelectorAll("tr[data-t]").forEach((tr) => tr.addEventListener("click", () => choisir(tr.dataset.t)));
-    tb.dataset.pret = "1";
+    tb.dataset.signature = signature;
   }
   for (const l of lignes) {
     const tr = tb.querySelector(`tr[data-t="${CSS.escape(l.ticker)}"]`); if (!tr) continue;
     const px = tr.querySelector(".px"), vr = tr.querySelector(".vr"), avant = etat.watch[l.ticker];
-    px.textContent = l.prix == null ? "–" : fmt(l.prix, l.prix < 10 ? 4 : 2);
+    const dec = l.prix != null && l.prix < 10 ? 4 : 2;
+    px.textContent = l.prix == null ? "–" : fmt(l.prix, dec);
     vr.textContent = pct(l.var); vr.className = `vr ${cls(l.var)}`;
     if (avant != null && l.prix != null && l.prix !== avant) {
       px.classList.remove("flash-up", "flash-down"); void px.offsetWidth; px.classList.add(l.prix > avant ? "flash-up" : "flash-down");
@@ -340,9 +430,13 @@ async function majWatchlist() {
     etat.watch[l.ticker] = l.prix;
     tr.classList.toggle("sel", l.ticker === etat.ticker);
     if (l.ticker === etat.ticker) {
-      $("c-prix").textContent = l.prix == null ? "–" : fmt(l.prix, l.prix < 10 ? 4 : 2);
+      $("c-prix").textContent = l.prix == null ? "–" : fmt(l.prix, dec);
       $("c-var").textContent = pct(l.var); $("c-var").className = `var ${cls(l.var)}`;
+      $("c-bid").textContent = l.achat == null ? "–" : fmt(l.achat, dec);
+      $("c-ask").textContent = l.vente == null ? "–" : fmt(l.vente, dec);
+      $("c-source").textContent = `${({ "1Min": "1", "5Min": "5", "15Min": "15", "1H": "60", "1D": "1J" })[etat.tf]} · ALPACA${l.crypto ? "" : " IEX"}`;
       majDerniereBougie(l.prix);
+      majLegendes();
     }
   }
   $("w-maj").textContent = new Date().toLocaleTimeString("fr-FR");
@@ -412,61 +506,121 @@ async function majJournal() {
 
 // ---------------------------------------------------------------- console
 
-function ligneFlux(l) {
-  // une ligne réelle du passage : outil de données, conclusion d'agent, décision, ordre
+const ANALYSTES = new Set(["Analyste technique", "Analyste news", "Analyste fondamental", "Analyste Quant EXAONE"]);
+const SEP = "- ".repeat(80);
+const milliers = (n) => (n >= 1000 ? `${fmt(n / 1000, 1)}k` : String(n || 0));
+
+function ligneFlux(l, dernier, enCours) {
+  // une ligne réelle du passage : outil de données, conclusion d'agent, débat, décision, ordre
   const t = `<span class="f-t">${esc(l.t)}</span>`;
   const agent = `<span class="f-agent" title="${esc(l.agent || "")}">${esc(l.agent || "")}</span>`;
   const duree = l.duree != null ? `<span class="f-duree">${l.duree < 10 ? fmt(l.duree, 2) : fmt(l.duree, 0)} s</span>` : "";
-  const icones = { outil: ["✓", "up"], decision: ["◆", "amber"], ordre: ["→", "bleu"], ok: ["✓", "up"], err: ["✗", "down"] };
+  const tape = dernier && enCours ? " tape" : "";
   if (l.genre === "ticker") {
-    return `<div class="fl f-ticker">${t}<span class="f-cmd"><span class="p">$</span> tradingagents analyse <b>${esc(l.txt)}</b> <span class="muted">--analystes marché,news,fondamentaux,exaone</span></span></div>`;
+    return `<div class="f-sep">${SEP}</div><div class="fl f-ticker${tape}">${t}<span class="f-cmd"><span class="p">$</span> tradingagents analyse <b>${esc(l.txt)}</b> <span class="muted">--horizon 5j --profondeur complète</span></span></div>`;
   }
-  const [ico, couleur] = icones[l.genre] || ["·", "muted"];
+  if (l.genre === "px") {
+    return `<div class="fl g-px">${t}<span class="f-i"></span><span class="f-agent">px</span><span class="f-txt${tape}">${esc(l.txt.replace(/^px /, ""))}</span></div>`;
+  }
+  const icones = { outil: ["✓", "up"], decision: ["◆", "amber"], ordre: ["→", "bleu"], ok: ["✓", "up"], err: ["✗", "down"], debat: ["⇄", "violet"] };
+  const [ico, couleur] = icones[l.genre] || ["", "muted"];
+  const famille = ANALYSTES.has(l.agent) ? " ag-analyste" : l.agent === "Chercheur haussier" ? " ag-haussier" : l.agent === "Chercheur baissier" ? " ag-baissier" : "";
+  const titre = l.detail && l.detail !== l.txt ? ` title="${esc(l.detail)}"` : "";
   const texte = l.genre === "outil"
-    ? `<span class="f-txt f-ligne-outil"><span>${esc(l.txt)}</span><span class="f-pts"></span>${duree}</span>`
-    : `<span class="f-txt">${esc(l.txt)}${duree ? " " + duree : ""}</span>`;
-  return `<div class="fl g-${esc(l.genre)}">${t}<span class="f-i ${couleur}">${ico}</span>${agent}${texte}</div>`;
+    ? `<span class="f-txt f-ligne-outil${tape}"><span>${esc(l.txt)}</span><span class="f-pts"></span>${duree}</span>`
+    : `<span class="f-txt${tape}"${titre}>${esc(l.txt)}${duree && l.genre !== "decision" ? " " + duree : ""}</span>`;
+  return `<div class="fl g-${esc(l.genre)}${famille}">${t}<span class="f-i ${couleur}">${ico}</span>${agent}${texte}</div>`;
+}
+
+function ligneEquipe(p, enCours) {
+  // « équipe d'analystes [████░░] 2/4 ⟳ en parallèle », puis « 4/4 ✓ 4 rapports · 62 s »
+  const faits = (p.equipe || []).length, total = 4;
+  const fini = faits >= total;
+  const debut = p.graphe?.debut ? new Date(p.graphe.debut) : null;
+  const dernierAnalyste = (p.flux || []).filter((l) => ANALYSTES.has(l.agent) && l.genre !== "outil").at(-1);
+  const duree = fini && debut && dernierAnalyste ? ` · ${Math.round((new Date(`${p.graphe.debut.slice(0, 10)}T${dernierAnalyste.t}`) - debut) / 1000)} s` : "";
+  const etat = fini ? `<span class="up">✓ ${total} rapports${duree}</span>` : enCours ? `<span class="amber">⟳ en parallèle</span>` : "";
+  return `<div class="fl g-equipe"><span class="f-t"></span><span class="f-i"></span><span class="f-agent">équipe d'analystes</span><span class="f-txt"><span class="mini-barre"><i style="width:${(faits / total) * 100}%"></i></span>${faits}/${total} ${etat}</span></div>`;
+}
+
+function pourcent(agents, noms) {
+  const a = agents.filter((x) => noms.includes(x.nom));
+  if (!a.length) return 0;
+  return Math.round((a.filter((x) => x.statut === "fini").length + 0.5 * a.filter((x) => x.statut === "en_cours").length) / a.length * 100);
 }
 
 async function majConsole() {
   const p = await get("/api/progression"); etat.progression = p; majRobotUI();
   if (prefs.vue !== "complete" || prefs.caches.includes("terminal")) return;
-  const c = await get("/api/console?n=120");
+  const c = await get("/api/console?n=60");
   const enCours = p.etat === "en_cours" && p.maj && Date.now() - new Date(p.maj) < 15 * 60 * 1000;
   $("t-etat").textContent = enCours ? "● passage en cours" : p.fin ? `dernier passage ${quand(p.fin)}` : "";
   $("b-analyser").disabled = enCours;
   const r = etat.reglages, rb = etat.robot;
-  const tete = [`<div><span class="p">$</span> robot_du_jour ${enCours ? "<span class='up'>● live</span>" : ""}</div>`];
-  if (r) tete.push(`<div class="muted">  ✓ quick think   ${esc(r.modeles[0])}</div><div class="muted">  ✓ deep think    ${esc(r.modeles[1])}</div><div class="muted">  ✓ données       Yahoo Finance · SEC EDGAR · FRED · Alpaca · EXAONE (local)</div>`);
-  if (p.tickers) tete.push(`<div class="muted">  tickers : ${p.tickers.map((t) => `${t.statut === "fini" ? "✓" : t.statut === "en_cours" ? "▶" : "·"} ${esc(t.ticker)}`).join("   ")}${p.debut ? ` · démarré ${esc(quand(p.debut))}` : ""}</div>`);
-  $("t-head").innerHTML = tete.join("");
 
-  // le flux réel du dernier passage ; à défaut (anciens passages), son résumé lu dans la base
+  // en-tête, comme dans le terminal de la vidéo
+  const mode = rb ? (rb.dry_run ? "simulation" : "paper") : "";
+  const vivant = rb?.actif || enCours;
+  $("t-head").innerHTML = `<div><span class="p">$</span> <b>tradingagents</b><span class="droite ${vivant ? "up" : "muted"}">● ${vivant ? "live" : "arrêté"} · ${esc(mode)}</span></div>`
+    + (r ? `<div class="up">✓ <span class="muted">deep think   </span> ${esc(r.modeles[1])}</div><div class="up">✓ <span class="muted">quick think  </span> ${esc(r.modeles[0])}</div>`
+      + `<div class="up">✓ <span class="muted">analystes 4 · chercheurs 2 · équipe risque 3 · PM 1</span></div>`
+      + `<div class="up">✓ <span class="muted">données : alpaca + yahoo · ${esc(r.tickers.join(" "))} · news · macro FRED · EXAONE</span></div>` : "");
+
+  // le flux réel : chaque ligne vient des outils, des agents, du robot ou d'Alpaca
   const flux = p.flux || [];
-  let corps = flux.map(ligneFlux).join("");
-  if (!flux.length && p.dernier) {
+  let html = "";
+  if (flux.length) {
+    const premierAnalyste = flux.findIndex((l) => ANALYSTES.has(l.agent) && l.genre !== "outil");
+    flux.forEach((l, i) => {
+      if (i === premierAnalyste) html += ligneEquipe(p, enCours);
+      html += ligneFlux(l, i === flux.length - 1, enCours);
+    });
+    if (enCours && premierAnalyste < 0 && p.graphe) html += ligneEquipe(p, enCours);
+  } else if (p.dernier) {
     const d = p.dernier;
-    corps = `<div class="muted">  dernier passage : ${esc(quand(d.debut))} · ${esc(d.tickers)} · ${usd(d.cout_usd)}</div>`
-      + (d.decisions || []).map((x) => `<div>  <span class="up">✓</span> ${esc(x.ticker)} · ${esc(x.note)} → ${esc(x.action)}${x.qty ? " " + qte(x.qty) : ""} · ${esc(x.statut)}</div>`).join("");
-  } else if (!flux.length) corps = `<div class="muted">  Aucun passage pour l'instant.</div>`;
+    html = `<div class="muted">dernier passage : ${esc(quand(d.debut))} · ${esc(d.tickers)} · ${usd(d.cout_usd)}</div>`
+      + (d.decisions || []).map((x) => `<div><span class="up">✓</span> ${esc(x.ticker)} · ${esc(x.note)} → ${esc(x.action)}${x.qty ? " " + qte(x.qty) : ""} · ${esc(x.statut)}</div>`).join("");
+  } else html = `<div class="muted">Aucun passage pour l'instant.</div>`;
   if (!enCours && rb) {
-    corps += rb.actif
-      ? `<div class="f-attente">  <span class="up">●</span> robot actif · en attente · prochain passage ${esc(textePassage(rb))}</div>`
-      : `<div class="f-attente down">  ● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`;
+    html += `<div class="f-sep">${SEP}</div>` + (rb.actif
+      ? `<div class="f-attente"><span class="up">●</span> robot actif · en attente · prochain passage ${esc(textePassage(rb))}</div>`
+      : `<div class="f-attente down">● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`);
   }
+  const fluxEl = $("t-flux"), enBas = fluxEl.scrollTop + fluxEl.clientHeight >= fluxEl.scrollHeight - 30;
+  const nbAvant = etat.nbLignesFlux || 0;
+  fluxEl.innerHTML = html;
+  if (flux.length > nbAvant && nbAvant) fluxEl.querySelectorAll(".fl").forEach((el, i, tous) => { if (i >= tous.length - (flux.length - nbAvant)) el.classList.add("nouveau"); });
+  etat.nbLignesFlux = flux.length;
+  if (enBas || enCours) fluxEl.scrollTop = fluxEl.scrollHeight;
 
-  // le graphe des agents : en direct pendant un passage, sinon l'état final du dernier ticker
-  const agents = (p.agents || []).filter((a) => a.statut !== "attente").length ? p.agents : null;
-  const graphe = agents ? `<div class="muted f-titre">${enCours ? "agents au travail" : "graphe des agents · terminé"}${p.courant || p.tickers?.at(-1)?.ticker ? " · " + esc(p.courant || p.tickers.at(-1).ticker) : ""}</div>` + agents.map((a) =>
-    `<div class="agent ${a.statut}"><span>${a.statut === "fini" ? "✓" : a.statut === "en_cours" ? "▶" : "·"} ${esc(a.libelle)}</span><div class="barre"><i></i></div><span>${a.statut === "fini" ? "100 %" : a.statut === "en_cours" ? "en cours" : ""}</span></div>`).join("") : "";
+  // zone fixe du bas : positions en direct, état du graphe, barres de progression
+  const g = p.graphe || {}, agents = p.agents || [];
+  const positions = (etat.compte?.positions || []).map((x) =>
+    `<div class="fl"><span class="f-t"></span><span class="f-i ${cls(x.gain)}">●</span><span class="f-agent">position ${esc(x.ticker)}</span><span class="f-txt"><span class="${cls(x.gain_pct)}">${pct(x.gain_pct)}</span> · ${qte(x.qty)} · px ${fmt(x.prix)} · ${esc(mode)}</span></div>`).join("");
+  const enTete = enCours
+    ? `<span class="amber">⟳ graphe des agents en cours${p.courant ? " · " + esc(p.courant) : ""}…</span>`
+    : g.fin ? `<span>graphe terminé <span class="up">✓</span> → <b>${esc(g.resultat || "")}</b></span>` : `<span class="muted">graphe des agents</span>`;
+  const barres = [["équipe d'analystes", ["Market Analyst", "News Analyst", "Fundamentals Analyst", "Quant Forecast Analyst"]],
+                  ["débat haussier / baissier", ["Bull Researcher", "Bear Researcher", "Research Manager"]],
+                  ["trader et revue des risques", ["Trader", "Aggressive Analyst", "Conservative Analyst", "Neutral Analyst", "Portfolio Manager"]]];
+  $("t-pin").innerHTML = positions
+    + `<div class="p-graphe">${enTete}<span class="muted">tokens ${milliers(g.tokens)} · ${usd(g.cout || 0)}</span></div>`
+    + barres.map(([nom, noms]) => {
+      const v = pourcent(agents, noms), actif = agents.some((a) => noms.includes(a.nom) && a.statut === "en_cours");
+      return `<div class="p-barre${actif ? " actif" : ""}"><span>${actif ? "▶" : v === 100 ? "✓" : "·"} ${nom}</span><div class="barre"><i style="--v:${v}%"></i></div><span>${v} %</span></div>`;
+    }).join("");
 
-  const term = $("term"), enBas = term.scrollTop + term.clientHeight >= term.scrollHeight - 30;
-  $("t-agents").innerHTML = `<div class="t-flux">${corps}</div>${graphe}`;
+  // barre d'état, comme en bas du terminal de la vidéo
+  const s = etat.stats || {}, h = etat.horloge || {};
+  const pnl = etat.compte ? etat.compte.total_pct : null;
+  $("t-status").innerHTML = `pnl <span class="${cls(pnl)}">${pct(pnl, 1)}</span> ${esc(mode)} · ordres ${s.ordres_executes ?? 0}`
+    + ` · moy. ${s.duree_moyenne_s ? fmt(s.duree_moyenne_s / 60, 1) + " min" : "–"} par analyse · données 0 $/mois · latence ${h.latence_ms != null ? h.latence_ms + " ms" : "–"}`;
+
+  // journal technique, replié
   const lignes = (c.lignes || []).slice(-40);
   $("t-log").innerHTML = lignes.length ? `<details${etat.journalOuvert ? " open" : ""}><summary>journal technique du ${esc((c.fichier || "").replace(".log", ""))} (${lignes.length} lignes)</summary>`
     + lignes.map((l) => `<div class="${/ERROR|échec/.test(l) ? "err" : /ACHAT|VENTE|envoyé/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("") + "</details>" : "";
   $("t-log").querySelector("details")?.addEventListener("toggle", (e) => (etat.journalOuvert = e.target.open));
-  if (enBas) term.scrollTop = term.scrollHeight;
   if (majConsole.etaitEnCours && !enCours) { majJournal(); majCompte(); majStats().catch(() => {}); }
   majConsole.etaitEnCours = enCours;
 }
@@ -532,6 +686,7 @@ function rendreHistorique(h) {
 }
 async function majStats() {
   const h = await get("/api/stats");
+  etat.stats = h;
   const html = rendreHistorique(h);
   $("historique").innerHTML = html; $("s-historique").innerHTML = html;
   $("s-hist-depuis").textContent = h.premier_jour ? `suivi depuis le ${new Date(h.premier_jour + "T12:00:00").toLocaleDateString("fr-FR")}` : "";
@@ -595,6 +750,7 @@ $("tfs").addEventListener("click", async (e) => {
   await chargerBougies(); cadrer();
 });
 $("t-ema").addEventListener("change", dessinerEma);
+$("t-zones").addEventListener("change", dessinerCone);
 $("t-exaone").addEventListener("change", dessinerCone);
 document.querySelector(".onglets").addEventListener("click", (e) => {
   const b = e.target.closest("button"); if (!b) return;
@@ -619,6 +775,7 @@ function boucle(fn, ms) {
   tour();
 }
 
+setInterval(() => { const e = $("c-utc"); if (e) e.textContent = new Date().toISOString().slice(11, 19) + " (UTC)"; }, 1000);
 appliquerPrefs();
 (async () => {
   try { await majReglages(); } catch { toast("Serveur injoignable"); }

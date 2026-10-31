@@ -37,7 +37,17 @@ NY = ZoneInfo("America/New_York")
 STATIC = Path(__file__).parent / "static"
 RAPPORTS = config.ROOT / "resultats" / "reports"
 LOGS = config.ROOT / "resultats" / "logs"
-MARCHES = ("SPY", "QQQ", "GLD")  # repères affichés dans la watchlist, jamais tradés
+# Repères affichés dans la watchlist (jamais tradés) : (section, symbole Alpaca, nom affiché)
+REPERES = [
+    ("Crypto", "SOL/USD", "Solana"), ("Crypto", "XRP/USD", "XRP"), ("Crypto", "DOGE/USD", "Dogecoin"),
+    ("Crypto", "ADA/USD", "Cardano"), ("Crypto", "AVAX/USD", "Avalanche"), ("Crypto", "LINK/USD", "Chainlink"),
+    ("Crypto", "LTC/USD", "Litecoin"), ("Crypto", "DOT/USD", "Polkadot"),
+    ("Devises (ETF)", "FXE", "Euro"), ("Devises (ETF)", "FXY", "Yen"), ("Devises (ETF)", "UUP", "Dollar US"),
+    ("Indices et matières premières", "SPY", "S&P 500"), ("Indices et matières premières", "QQQ", "Nasdaq 100"),
+    ("Indices et matières premières", "DIA", "Dow Jones"), ("Indices et matières premières", "GLD", "Or"),
+    ("Indices et matières premières", "SLV", "Argent"),
+]
+MARCHES = tuple(sym for _, sym, _ in REPERES)
 
 UNITES = {"Min": TimeFrameUnit.Minute, "H": TimeFrameUnit.Hour, "D": TimeFrameUnit.Day}
 TIMEFRAMES = {"1Min": (1, "Min", 1), "5Min": (5, "Min", 4), "15Min": (15, "Min", 10), "1H": (1, "H", 30), "1D": (1, "D", 500)}
@@ -45,6 +55,14 @@ TIMEFRAMES = {"1Min": (1, "Min", 1), "5Min": (5, "Min", 4), "15Min": (15, "Min",
 app = FastAPI(title="Robot de trading")
 # refuse les requêtes dont l'adresse n'est pas ce PC (protège du « DNS rebinding » par une page web malveillante)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+@app.middleware("http")
+async def sans_cache(request, appel_suivant):
+    """Le navigateur revalide toujours la page et ses fichiers : une mise à jour est visible au premier F5."""
+    reponse = await appel_suivant(request)
+    reponse.headers["Cache-Control"] = "no-cache"
+    return reponse
+
 r = config.charger()
 tc = client(r)
 actions_data, crypto_data = marche.clients()
@@ -117,9 +135,12 @@ def reglages():
 @app.get("/api/horloge")
 def horloge():
     def calcul():
+        t0 = time.monotonic()
         c = tc.get_clock()
+        latence = round((time.monotonic() - t0) * 1000)
         return {"ouvert": c.is_open, "prochaine_ouverture": c.next_open.isoformat(),
-                "prochaine_cloture": c.next_close.isoformat(), "maintenant": c.timestamp.isoformat()}
+                "prochaine_cloture": c.next_close.isoformat(), "maintenant": c.timestamp.isoformat(),
+                "latence_ms": latence}
     return cache("horloge", 30, calcul)
 
 
@@ -129,18 +150,21 @@ def horloge():
 def watchlist():
     def calcul():
         tickers = _tickers()
-        tous = list(tickers) + [m for m in MARCHES if m not in tickers]
-        snaps = marche.snapshots(tous)
+        sections = [("Tes tickers (robot)", t, t) for t in tickers] + [x for x in REPERES if x[1] not in tickers]
+        snaps = marche.snapshots([sym for _, sym, _ in sections])
         lignes = []
-        for t in tous:
+        for section, t, nom in sections:
             s = snaps.get(t)
+            base = {"ticker": t, "nom": nom, "section": section, "suivi": t in tickers, "crypto": est_crypto(t)}
             if not s or (s.latest_trade is None and s.latest_quote is None):
-                lignes.append({"ticker": t, "prix": None, "var": None, "suivi": t in tickers})
+                lignes.append(base | {"prix": None, "var": None})
                 continue
             prix = marche.dernier_prix(s)
             ref = s.previous_daily_bar.close if s.previous_daily_bar else None
-            lignes.append({"ticker": t, "prix": prix, "var": (prix / ref - 1) if ref else None,
-                           "suivi": t in tickers, "crypto": est_crypto(t)})
+            q = s.latest_quote
+            lignes.append(base | {"prix": prix, "var": (prix / ref - 1) if ref else None,
+                                  "achat": float(q.bid_price) if q and q.bid_price else None,
+                                  "vente": float(q.ask_price) if q and q.ask_price else None})
         return lignes
     return cache("watchlist", 1.5, calcul)
 
@@ -291,16 +315,23 @@ def stats():
 
 
 def _synchro_continue() -> None:
-    """Toutes les 5 minutes : ordres Alpaca, photo du compte, prévisions échues (tout est gratuit)."""
+    """Chaque minute : les ordres Alpaca (stops et objectifs touchés apparaissent dans la console).
+    Toutes les 5 minutes : photo du compte et prévisions échues. Tout est gratuit."""
+    tour = 0
     while True:
         try:
-            db.importer_journal()
-            db.synchroniser(tc, config.charger().tickers)
-            with _verrou_cache:
-                _cache.pop("stats", None)
+            tickers = config.charger().tickers
+            if tour % 5 == 0:
+                db.importer_journal()
+                db.synchroniser(tc, tickers)
+                with _verrou_cache:
+                    _cache.pop("stats", None)
+            else:
+                db.synchroniser_ordres(tc, tickers)
         except Exception as exc:
             print(f"Synchronisation de l'historique en échec : {exc}")
-        time.sleep(300)
+        tour += 1
+        time.sleep(60)
 
 
 threading.Thread(target=_synchro_continue, daemon=True, name="synchro-historique").start()

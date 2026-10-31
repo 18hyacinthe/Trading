@@ -22,3 +22,6 @@ resultats_*.txt
 # Outils locaux
 .claude/
 *.tmp
+
+# Vidéos de référence (locales)
+_reference/

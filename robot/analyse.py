@@ -11,18 +11,12 @@ from tradingagents.dataflows.exaone_forecast import yahoo_symbol
 from tradingagents.default_config import build_default_config
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 
-from robot.config import ROOT, Reglages
+from robot.config import PRIX, ROOT, Reglages
 from robot.progression import SuiviAgents
 from robot.risque import est_crypto
 
 ANALYSTES = ("market", "news", "fundamentals", "forecast")
 
-# $ par million de tokens (entrée, sortie)
-PRIX = {
-    "claude-haiku-5-5": (0.10, 0.50),
-    "claude-sonnet-5-5": (2.00, 10.00),
-    "claude-opus-5-5": (4.00, 20.00),
-}
 
 
 @dataclass

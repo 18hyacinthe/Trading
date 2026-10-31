@@ -248,6 +248,9 @@ def synchroniser_ordres(tc, tickers: tuple[str, ...] = (), chemin: Path | None =
     for o in tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, limit=500, nested=True)):
         ajouter(o)
     with connexion(chemin) as con:
+        avant = {r["id"]: r["statut"] for r in con.execute("SELECT id, statut FROM ordres")}
+    _signaler_sorties(lignes, avant, chemin)
+    with connexion(chemin) as con:
         con.executemany("""INSERT INTO ordres (id, parent_id, ticker, cote, type, classe, qty, qty_executee,
                 prix_execution, stop_price, limit_price, statut, cree, execute, maj)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -255,6 +258,26 @@ def synchroniser_ordres(tc, tickers: tuple[str, ...] = (), chemin: Path | None =
                 prix_execution = excluded.prix_execution, statut = excluded.statut,
                 execute = excluded.execute, maj = excluded.maj""", lignes)
     return len(lignes)
+
+
+def _signaler_sorties(lignes: list[tuple], avant: dict, chemin: Path | None) -> None:
+    """Un stop ou un objectif vient d'être exécuté chez Alpaca : une ligne dans la console, avec le résultat."""
+    from robot import progression
+
+    recent = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    for (oid, _parent, ticker, cote, type_, _classe, _q, qty, prix, _stop, _limite, statut, _cree, execute, _maj) in lignes:
+        if cote != "sell" or statut != "filled" or type_ not in ("stop", "stop_limit", "limit") or not prix:
+            continue
+        nouveau = (oid in avant and avant[oid] != "filled") or (oid not in avant and (execute or "") >= recent)
+        if not nouveau:
+            continue
+        with connexion(chemin) as con:
+            achat = con.execute("""SELECT prix_execution FROM ordres WHERE ticker = ? AND cote = 'buy'
+                                   AND prix_execution IS NOT NULL ORDER BY execute DESC LIMIT 1""", (ticker,)).fetchone()
+        resultat = f" · {prix / achat[0] - 1:+.2%}" if achat and achat[0] else ""
+        quoi = "stop touché" if type_ in ("stop", "stop_limit") else "objectif touché"
+        progression.ligne(f"{quoi} {prix:,.2f} · {qty:g} {ticker} vendu{resultat}",
+                          "ordre" if quoi == "objectif touché" else "err", agent="Alpaca")
 
 
 def photo_compte(tc, tickers: tuple[str, ...] = (), prix_spy: float | None = None,
@@ -347,6 +370,10 @@ def statistiques(capital_depart: float, chemin: Path | None = None) -> dict:
         verifs = con.execute("""SELECT d.ticker, d.prob_hausse, v.hausse_reelle, v.dans_fourchette
                                 FROM verifs v JOIN decisions d ON d.id = v.decision_id""").fetchall()
         dernieres_pos = con.execute("""SELECT * FROM positions WHERE horodatage = (SELECT MAX(horodatage) FROM positions)""").fetchall()
+        nb_ordres = con.execute("SELECT COUNT(*) FROM ordres WHERE qty_executee > 0").fetchone()[0]
+        duree = con.execute("""SELECT AVG((julianday(p.fin) - julianday(p.debut)) * 86400.0 /
+                                   (LENGTH(p.tickers) - LENGTH(REPLACE(p.tickers, ',', '')) + 1))
+                               FROM passages p WHERE p.fin IS NOT NULL""").fetchone()[0]
 
     # profit par mois : du dernier solde du mois précédent (ou du capital de départ) au dernier solde du mois
     par_mois, base = [], capital_depart
@@ -389,6 +416,7 @@ def statistiques(capital_depart: float, chemin: Path | None = None) -> dict:
     return {"premier_jour": premier, "jours_suivis": len(soldes), "par_mois": par_mois, "par_ticker": par_ticker,
             "decisions": dict(compte), "exaone": ex, "spy_depuis_debut": spy_perf,
             "cout_total": round(sum(r["cout"] or 0 for r in couts), 2),
+            "ordres_executes": nb_ordres, "duree_moyenne_s": round(duree) if duree else None,
             "soldes": [{"jour": s["jour"], "capital": s["capital"], "spy": s["spy"]} for s in soldes]}
 
 

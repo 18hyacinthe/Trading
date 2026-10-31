@@ -17,7 +17,7 @@ from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
 
-from robot.config import ROOT
+from robot.config import PRIX, ROOT
 
 FICHIER = ROOT / "resultats" / "etat" / "progression.json"
 
@@ -87,6 +87,8 @@ def debut_ticker(ticker: str, etape: str) -> None:
     with _verrou:
         e = _lire()
         e["courant"], e["etape"], e["agents"] = ticker, etape, _agents_vides()
+        e["graphe"] = {"debut": _maintenant(), "fin": None, "tokens": 0, "cout": 0.0, "resultat": ""}
+        e["equipe"], e["emis"] = [], []
         e.setdefault("flux", []).append({"t": datetime.now().strftime("%H:%M:%S"), "txt": ticker, "genre": "ticker"})
         for t in e.get("tickers", []):
             if t["ticker"] == ticker:
@@ -111,6 +113,15 @@ def fin_ticker(ticker: str, resume: str) -> None:
             if a["statut"] == "en_cours":
                 a["statut"] = "fini"
         e["etape"] = resume
+        _ecrire(e)
+
+
+def fin_graphe(resultat: str) -> None:
+    """Le graphe des agents a fini pour ce ticker : ce qu'il en est sorti (ordre envoyé, simulé, aucun)."""
+    with _verrou:
+        e = _lire()
+        g = e.setdefault("graphe", {})
+        g["fin"], g["resultat"] = _maintenant(), resultat
         _ecrire(e)
 
 
@@ -235,22 +246,47 @@ def _verdict(texte: str) -> str:
     return ""
 
 
+def compact(texte: str, longueur: int = 64) -> str:
+    """Une conclusion en quelques mots, comme sur un terminal : coupée à la première pause naturelle."""
+    texte = texte.strip().rstrip(".")
+    if len(texte) <= longueur:
+        return texte
+    for sep in (" ; ", " — ", " : ", ", ", " (", " car ", " mais "):
+        i = texte.find(sep, 20)
+        if 0 < i <= longueur:
+            return texte[:i].rstrip(" ,;:")
+    coupe = texte[:longueur].rsplit(" ", 1)[0]
+    return coupe.rstrip(" ,;:") + "…"
+
+
+ANALYSTES = {n for n, _, g in ETAPES if g == 0}
+HAUSSIER, BAISSIER = {"Buy", "Overweight"}, {"Sell", "Underweight"}
+
+
+def _cout(modele: str, entree: int, sortie: int) -> float:
+    p_in, p_out = next((p for k, p in PRIX.items() if (modele or "").startswith(k)), (0.0, 0.0))
+    return entree / 1e6 * p_in + sortie / 1e6 * p_out
+
+
 class SuiviAgents(BaseCallbackHandler):
-    """Suit le graphe TradingAgents en direct : état de chaque agent, outils appelés, conclusions.
+    """Suit le graphe TradingAgents en direct : état de chaque agent, outils appelés, conclusions,
+    tokens et coût.
 
     Branché au niveau du graphe, il reçoit tous les événements : chaque appel à Claude
     porte le nom du nœud LangGraph qui l'a lancé, chaque outil son nom et sa durée.
     """
 
     def __init__(self) -> None:
-        self._llm: dict = {}      # run_id -> (nœud, début)
+        self._llm: dict = {}      # run_id -> (nœud, début, modèle)
         self._outils: dict = {}   # run_id -> (nœud, outil, début)
 
     def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id=None, metadata=None, **kwargs: Any) -> None:
         nom = _noeud(metadata)
         if nom not in _GROUPE:
             return
-        self._llm[run_id] = (nom, time.monotonic())
+        modele = (metadata or {}).get("ls_model_name") or ((serialized or {}).get("kwargs") or {}).get("model", "")
+        self._llm[run_id] = (nom, time.monotonic(), modele)
+        risque = None
         with _verrou:
             e = _lire()
             groupe = _GROUPE[nom]
@@ -262,25 +298,57 @@ class SuiviAgents(BaseCallbackHandler):
                     # analystes en parallèle ; ailleurs, un seul agent parle à la fois
                     a["statut"] = "fini"
             e["etape"] = f"{LIBELLES[nom]} au travail"
+            if nom == "Portfolio Manager" and "risque" not in e.setdefault("emis", []):
+                e["emis"].append("risque")
+                etat = {a["nom"]: a["statut"] for a in e.get("agents", [])}
+                risque = "  ".join(f"{lib} {'✓' if etat.get(n) == 'fini' else '·'}" for n, lib in
+                                   (("Aggressive Analyst", "agressif"), ("Neutral Analyst", "neutre"),
+                                    ("Conservative Analyst", "prudent")))
             _ecrire(e)
+        if risque:
+            ligne(risque, "info", agent="équipe risque")
 
     def on_llm_end(self, response: Any, *, run_id=None, **kwargs: Any) -> None:
-        nom, debut = self._llm.pop(run_id, (None, None))
+        nom, debut, modele = self._llm.pop(run_id, (None, None, None))
         if not nom:
             return
         try:
             gen = response.generations[0][0]
             message = getattr(gen, "message", None)
-            if message is not None and getattr(message, "tool_calls", None):
-                return  # l'agent demande des données : ses outils s'afficheront à leur retour
-            texte = gen.text or (message.content if message is not None else "")
-            if isinstance(texte, list):
-                texte = " ".join(b.get("text", "") for b in texte if isinstance(b, dict))
+            usage = getattr(message, "usage_metadata", None) or {}
         except (AttributeError, IndexError):
             return
+        entree, sortie = int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+        if entree or sortie:
+            with _verrou:
+                e = _lire()
+                g = e.setdefault("graphe", {})
+                g["tokens"] = g.get("tokens", 0) + entree + sortie
+                g["cout"] = round(g.get("cout", 0.0) + _cout(modele, entree, sortie), 4)
+                _ecrire(e)
+        if message is not None and getattr(message, "tool_calls", None):
+            return  # l'agent demande des données : ses outils s'afficheront à leur retour
+        texte = gen.text or (message.content if message is not None else "")
+        if isinstance(texte, list):
+            texte = " ".join(b.get("text", "") for b in texte if isinstance(b, dict))
         resume, genre = resumer(nom, texte)
-        if resume:
-            ligne(resume, genre, agent=LIBELLES[nom], duree=round(time.monotonic() - debut, 1))
+        if not resume:
+            return
+        duree = round(time.monotonic() - debut, 1)
+        if nom in ANALYSTES:
+            with _verrou:
+                e = _lire()
+                equipe = e.setdefault("equipe", [])
+                if nom not in equipe:
+                    equipe.append(nom)
+                _ecrire(e)
+        ligne(compact(resume, 70 if genre == "decision" else 64), genre, agent=LIBELLES[nom], duree=duree, detail=resume)
+        if nom == "Research Manager":
+            note = re.search(r"(Buy|Overweight|Hold|Underweight|Sell)", resume)
+            if note:
+                gagnant = ("haussier l'emporte" if note.group(1) in HAUSSIER else
+                           "baissier l'emporte" if note.group(1) in BAISSIER else "égalité, on attend")
+                ligne(f"débat → {gagnant} · {note.group(1)}", "debat", agent="débat")
 
     def on_tool_start(self, serialized: Any, input_str: str, *, run_id=None, metadata=None, **kwargs: Any) -> None:
         outil = (serialized or {}).get("name") or kwargs.get("name") or "outil"
