@@ -180,6 +180,28 @@ def deja_analyses(jour: str, chemin: Path | None = None) -> set[str]:
         return {r[0] for r in con.execute("SELECT DISTINCT ticker FROM decisions WHERE jour = ?", (jour,))}
 
 
+def dernier_passage(chemin: Path | None = None) -> dict | None:
+    """Le dernier passage et ses décisions ; à défaut (anciens passages), les décisions du dernier jour."""
+    with connexion(chemin) as con:
+        p = con.execute("SELECT * FROM passages ORDER BY id DESC LIMIT 1").fetchone()
+        if p:
+            d = con.execute("""SELECT ticker, note, action, qty, statut FROM decisions WHERE passage_id = ?
+                               ORDER BY id""", (p["id"],)).fetchall()
+            return dict(p) | {"decisions": [dict(x) for x in d]}
+        der = con.execute("SELECT MAX(horodatage) h, jour FROM decisions").fetchone()
+        if not der or not der["h"]:
+            return None
+        d = con.execute("""SELECT ticker, note, action, qty, statut, horodatage, cout_usd FROM decisions
+                           WHERE jour = ? ORDER BY horodatage DESC, id DESC""", (der["jour"],)).fetchall()
+        vus, garde = set(), []
+        for x in d:  # la dernière décision de chaque ticker ce jour-là
+            if x["ticker"] not in vus:
+                vus.add(x["ticker"]); garde.append(dict(x))
+        garde.reverse()
+        return {"debut": min(x["horodatage"] for x in garde), "tickers": ", ".join(x["ticker"] for x in garde),
+                "cout_usd": sum(x["cout_usd"] or 0 for x in garde), "statut": "fini", "decisions": garde}
+
+
 def importer_journal(chemin_jsonl: Path = JOURNAL_JSONL, chemin: Path | None = None) -> int:
     """Recopie les décisions de l'ancien journal.jsonl (une seule fois : les doublons sont ignorés)."""
     if not chemin_jsonl.exists():

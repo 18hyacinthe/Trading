@@ -33,11 +33,13 @@ const etat = { ticker: null, tf: "15Min", reglages: null, robot: null, compte: n
 
 // ---------------------------------------------------------------- préférences d'affichage (gardées dans ce navigateur)
 
-const PREFS_DEFAUT = { vue: "simple", disp: "droite", caches: [] };
+const PREFS_DEFAUT = { vue: "simple", disp: "droite", caches: [], ticker: null, tf: "15Min" };
 function lirePrefs() {
   try { return { ...PREFS_DEFAUT, ...JSON.parse(localStorage.getItem("robot-prefs") || "{}") }; } catch { return { ...PREFS_DEFAUT }; }
 }
 const prefs = lirePrefs();
+etat.tf = prefs.tf || "15Min";  // au rafraîchissement, on reprend le même graphique
+document.querySelectorAll("#tfs button").forEach((x) => x.classList.toggle("on", x.dataset.tf === etat.tf));
 function sauverPrefs() { try { localStorage.setItem("robot-prefs", JSON.stringify(prefs)); } catch { /* navigation privée */ } }
 
 function appliquerPrefs() {
@@ -54,7 +56,7 @@ function appliquerPrefs() {
   const col = $("col-droite");
   col.classList.toggle("vide", [...col.children].every((e) => e.hidden));
   volume.applyOptions({ visible: !prefs.caches.includes("volume") });
-  if (prefs.vue === "complete" && !etat.ticker && etat.reglages?.tickers.length) choisir(etat.reglages.tickers[0]);
+  if (prefs.vue === "complete" && !etat.ticker && etat.reglages?.tickers.length) choisir(tickerDeDepart());
   if (prefs.vue === "simple") majPerfSimple().catch(() => {});
 }
 
@@ -305,7 +307,7 @@ async function majReglages() {
     ["Perte du jour max", `${r.max_perte_jour_pct} %`], ["Risque par trade", `${r.risque_par_trade_pct} %`],
     ["Coût API total", usd(r.cout_total)],
   ].map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
-  if (prefs.vue === "complete" && !etat.ticker && r.tickers.length) choisir(r.tickers[0]);
+  if (prefs.vue === "complete" && !etat.ticker && r.tickers.length) choisir(tickerDeDepart());
 }
 
 async function majHorloge() {
@@ -424,7 +426,11 @@ async function majConsole() {
     tete.push(`<div class="muted">  tickers : ${p.tickers.map((t) => `${t.statut === "fini" ? "✓" : t.statut === "en_cours" ? "▶" : "·"} ${esc(t.ticker)}`).join("   ")}</div>`);
     for (const t of p.tickers.filter((x) => x.resume)) tete.push(`<div>  <span class="up">✓</span> ${esc(t.ticker)} · ${esc(t.resume)}</div>`);
     if (enCours && p.courant) tete.push(`<div class="up">  ▶ ${esc(p.courant)} · ${esc(p.etape || "")}</div>`);
-  } else tete.push(`<div class="muted">  Aucun passage suivi pour l'instant.</div>`);
+  } else if (p.dernier) {
+    const d = p.dernier;
+    tete.push(`<div class="muted">  dernier passage : ${esc(quand(d.debut))} · ${esc(d.tickers)} · ${usd(d.cout_usd)}${d.statut && d.statut !== "fini" ? " · " + esc(d.statut) : ""}</div>`);
+    for (const x of d.decisions || []) tete.push(`<div>  <span class="up">✓</span> ${esc(x.ticker)} · ${esc(x.note)} → ${esc(x.action)}${x.qty ? " " + qte(x.qty) : ""} · ${esc(x.statut)}</div>`);
+  } else tete.push(`<div class="muted">  Aucun passage pour l'instant.</div>`);
   const rb = etat.robot;
   if (!enCours && rb) {
     tete.push(rb.actif
@@ -510,9 +516,15 @@ async function majStats() {
 
 // ---------------------------------------------------------------- navigation et affichage
 
+function tickerDeDepart() {
+  const tous = [...(etat.reglages?.tickers || []), ...(etat.reglages?.marches || [])];
+  return tous.includes(prefs.ticker) ? prefs.ticker : etat.reglages.tickers[0];
+}
+
 async function choisir(t) {
   if (t === etat.ticker) return;
   etat.ticker = t; $("c-ticker").textContent = t;
+  prefs.ticker = t; sauverPrefs();
   $("c-prix").textContent = etat.watch[t] != null ? fmt(etat.watch[t]) : "–";
   document.querySelectorAll("#watchlist tr[data-t]").forEach((tr) => tr.classList.toggle("sel", tr.dataset.t === t));
   $("b-analyser").hidden = !etat.reglages?.tickers.includes(t);
@@ -555,7 +567,7 @@ document.addEventListener("keydown", (e) => {
 
 $("tfs").addEventListener("click", async (e) => {
   const b = e.target.closest("button"); if (!b) return;
-  etat.tf = b.dataset.tf;
+  etat.tf = b.dataset.tf; prefs.tf = etat.tf; sauverPrefs();
   $("tfs").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
   await chargerBougies(); cadrer();
 });

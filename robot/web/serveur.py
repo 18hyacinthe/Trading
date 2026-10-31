@@ -232,6 +232,7 @@ def historique():
 def suivi():
     etat = progression._lire()
     etat["analyse_lancee_ici"] = _analyse is not None and _analyse.poll() is None
+    etat["dernier"] = cache("dernier-passage", 10, db.dernier_passage)
     return etat
 
 
