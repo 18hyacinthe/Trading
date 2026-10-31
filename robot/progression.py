@@ -9,6 +9,7 @@ nœud LangGraph qui l'a lancé.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -86,6 +87,7 @@ def debut_ticker(ticker: str, etape: str) -> None:
     with _verrou:
         e = _lire()
         e["courant"], e["etape"], e["agents"] = ticker, etape, _agents_vides()
+        e.setdefault("flux", []).append({"t": datetime.now().strftime("%H:%M:%S"), "txt": ticker, "genre": "ticker"})
         for t in e.get("tickers", []):
             if t["ticker"] == ticker:
                 t["statut"] = "en_cours"
@@ -119,6 +121,16 @@ def fin_passage() -> None:
         _ecrire(e)
 
 
+def ligne(texte: str, genre: str = "info", **extra) -> None:
+    """Une ligne du flux en direct de la console : ce que le robot et les agents font vraiment."""
+    with _verrou:
+        e = _lire()
+        flux = e.setdefault("flux", [])
+        flux.append({"t": datetime.now().strftime("%H:%M:%S"), "txt": texte, "genre": genre, **extra})
+        e["flux"] = flux[-400:]
+        _ecrire(e)
+
+
 def _noeud(metadata: dict | None) -> str | None:
     """Le nœud de premier niveau : un analyste tourne dans son propre sous-graphe."""
     if not metadata:
@@ -128,13 +140,117 @@ def _noeud(metadata: dict | None) -> str | None:
     return haut if haut in _GROUPE else metadata.get("langgraph_node")
 
 
-class SuiviAgents(BaseCallbackHandler):
-    """Marque chaque agent « en cours » à son premier appel à Claude, et « fini » quand le groupe suivant démarre."""
+LIBELLES = {n: lib for n, lib, _ in ETAPES}
 
-    def on_chat_model_start(self, serialized: Any, messages: Any, *, metadata=None, **kwargs: Any) -> None:
+# Ce que va chercher chaque outil de données de TradingAgents
+OUTILS = {
+    "get_stock_data": "cours historiques",
+    "get_indicators": "indicateurs techniques",
+    "get_verified_market_snapshot": "photo du marché vérifiée",
+    "get_fundamentals": "fondamentaux",
+    "get_balance_sheet": "bilan",
+    "get_cashflow": "flux de trésorerie",
+    "get_income_statement": "compte de résultat",
+    "get_news": "news de l'actif",
+    "get_global_news": "news macro mondiales",
+    "get_insider_transactions": "transactions d'initiés",
+    "get_macro_indicators": "indicateurs macro FRED",
+    "get_prediction_markets": "marchés prédictifs Polymarket",
+}
+
+
+_ETIQUETTE = re.compile(r"^(\d+[.)]\s*)?([A-Za-zÀ-ÿ']+(?: [A-Za-zÀ-ÿ']+){0,2})\s?:\s+")
+_NOTE = re.compile(r"(?:Rating|Recommendation)\**\s*:\s*\**\s*(Buy|Overweight|Hold|Underweight|Sell)", re.I)
+_ACTION = re.compile(r"(?:FINAL TRANSACTION PROPOSAL|Action)\**\s*:\s*\**\s*(BUY|HOLD|SELL)", re.I)
+
+
+def _phrase(texte: str, longueur: int = 110) -> str:
+    """La première vraie phrase d'un rapport : sans Markdown, titres, métadonnées ni étiquettes (« Reasoning: »).
+
+    On cherche d'abord une phrase complète (60 caractères ou plus), puis, à défaut, une plus courte.
+    """
+    lignes = []
+    for brut in texte.splitlines():
+        ligne_ = re.sub(r"[*_`#>]+", "", brut).strip(" -•|\t")
+        if ligne_.count("|") > 1 or ligne_.startswith(("EXAONE Forecast", "Interpr")) or _NOTE.search(ligne_):
+            continue
+        ligne_ = re.sub(r"^\d+[.)]\s*", "", ligne_)
+        while _ETIQUETTE.match(ligne_):
+            ligne_ = _ETIQUETTE.sub("", ligne_, count=1)
+        lignes.append(re.split(r"(?<=[.!?])\s", ligne_)[0])
+    for minimum in (60, 25):
+        for ligne_ in lignes:
+            if len(ligne_) >= minimum:
+                return ligne_ if len(ligne_) <= longueur else ligne_[: longueur - 1].rstrip() + "…"
+    return ""
+
+
+def resumer(noeud: str, texte: str) -> tuple[str, str]:
+    """(résumé d'une ligne, genre) à partir de la vraie sortie d'un agent."""
+    texte = (texte or "").strip()
+    try:
+        d = json.loads(texte)  # sorties structurées : plan de recherche, proposition du Trader, décision finale
+    except (ValueError, TypeError):
+        d = None
+    if isinstance(d, dict):
+        if "recommendation" in d:
+            return f"→ {d['recommendation']} · {_phrase(d.get('rationale', ''), 90)}", "decision"
+        if "action" in d:
+            niveaux = " · ".join(x for x in (
+                f"entrée {d['entry_price']:g}" if d.get("entry_price") else "",
+                f"stop {d['stop_loss']:g}" if d.get("stop_loss") else "") if x)
+            debut = f"direction {str(d['action']).upper()}" + (f" · {niveaux}" if niveaux else "")
+            return f"{debut} · {_phrase(d.get('reasoning', ''), 70)}", "decision"
+        if "rating" in d:
+            cible = f" · objectif {d['price_target']:g}" if d.get("price_target") else ""
+            return f"→ {d['rating']}{cible} · {_phrase(d.get('executive_summary', ''), 80)}", "decision"
+    if noeud == "Quant Forecast Analyst" and "Interpr" in texte:
+        texte = texte.split("Interpr", 1)[1]  # l'interprétation, pas les chiffres bruts du modèle
+    note, action = _NOTE.search(texte), _ACTION.search(texte)
+    if noeud in ("Research Manager", "Portfolio Manager") and note:
+        return f"→ {note.group(1).capitalize()} · {_phrase(texte, 90)}", "decision"
+    if noeud == "Trader" and action:
+        return f"direction {action.group(1).upper()} · {_phrase(texte, 90)}", "decision"
+    return _phrase(_verdict(texte)) or _phrase(texte), "agent"
+
+
+_TITRE_CONCLUSION = re.compile(r"(conclusion|synth[eè]se|en r[ée]sum[ée]|verdict|bilan|en bref|signal|lecture)", re.I)
+_MOTS_VERDICT = re.compile(r"(haussi|baissi|neutre|biais|tendance|signal|surveiller|prudence|alléger|renforcer)", re.I)
+
+
+def _verdict(texte: str) -> str:
+    """Le passage où l'agent conclut : après un titre « Conclusion », « Synthèse »…, sinon la première phrase
+    qui tranche (haussier, baissier, biais, tendance…) plutôt que la vérification des données du début."""
+    lignes = texte.splitlines()
+    for i, brut in enumerate(lignes):
+        propre = re.sub(r"[*_`#>]+", "", brut).strip()
+        if len(propre) < 50 and _TITRE_CONCLUSION.search(propre):
+            suite = "\n".join(lignes[i + 1:i + 8])
+            reste = re.sub(r"^[^:]{0,40}:\s*", "", propre)
+            return suite if len(reste) < 25 else reste + "\n" + suite
+    for brut in lignes:
+        propre = re.sub(r"[*_`#>]+", "", brut).strip(" -•")
+        if len(propre) >= 50 and propre.count("|") < 2 and _MOTS_VERDICT.search(propre):
+            return propre
+    return ""
+
+
+class SuiviAgents(BaseCallbackHandler):
+    """Suit le graphe TradingAgents en direct : état de chaque agent, outils appelés, conclusions.
+
+    Branché au niveau du graphe, il reçoit tous les événements : chaque appel à Claude
+    porte le nom du nœud LangGraph qui l'a lancé, chaque outil son nom et sa durée.
+    """
+
+    def __init__(self) -> None:
+        self._llm: dict = {}      # run_id -> (nœud, début)
+        self._outils: dict = {}   # run_id -> (nœud, outil, début)
+
+    def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id=None, metadata=None, **kwargs: Any) -> None:
         nom = _noeud(metadata)
         if nom not in _GROUPE:
             return
+        self._llm[run_id] = (nom, time.monotonic())
         with _verrou:
             e = _lire()
             groupe = _GROUPE[nom]
@@ -145,6 +261,39 @@ class SuiviAgents(BaseCallbackHandler):
                 elif a["statut"] == "en_cours" and (g < groupe or (g == groupe and groupe != 0)):
                     # analystes en parallèle ; ailleurs, un seul agent parle à la fois
                     a["statut"] = "fini"
-            libelle = next(lib for n, lib, _ in ETAPES if n == nom)
-            e["etape"] = f"{libelle} au travail"
+            e["etape"] = f"{LIBELLES[nom]} au travail"
             _ecrire(e)
+
+    def on_llm_end(self, response: Any, *, run_id=None, **kwargs: Any) -> None:
+        nom, debut = self._llm.pop(run_id, (None, None))
+        if not nom:
+            return
+        try:
+            gen = response.generations[0][0]
+            message = getattr(gen, "message", None)
+            if message is not None and getattr(message, "tool_calls", None):
+                return  # l'agent demande des données : ses outils s'afficheront à leur retour
+            texte = gen.text or (message.content if message is not None else "")
+            if isinstance(texte, list):
+                texte = " ".join(b.get("text", "") for b in texte if isinstance(b, dict))
+        except (AttributeError, IndexError):
+            return
+        resume, genre = resumer(nom, texte)
+        if resume:
+            ligne(resume, genre, agent=LIBELLES[nom], duree=round(time.monotonic() - debut, 1))
+
+    def on_tool_start(self, serialized: Any, input_str: str, *, run_id=None, metadata=None, **kwargs: Any) -> None:
+        outil = (serialized or {}).get("name") or kwargs.get("name") or "outil"
+        self._outils[run_id] = (_noeud(metadata), outil, time.monotonic())
+
+    def on_tool_end(self, output: Any, *, run_id=None, **kwargs: Any) -> None:
+        nom, outil, debut = self._outils.pop(run_id, (None, None, None))
+        if outil:
+            ligne(OUTILS.get(outil, outil), "outil", agent=LIBELLES.get(nom, nom or ""),
+                  duree=round(time.monotonic() - debut, 2))
+
+    def on_tool_error(self, error: BaseException, *, run_id=None, **kwargs: Any) -> None:
+        nom, outil, _ = self._outils.pop(run_id, (None, None, None))
+        if outil:
+            ligne(f"{OUTILS.get(outil, outil)} indisponible ({error.__class__.__name__})", "err",
+                  agent=LIBELLES.get(nom, nom or ""))

@@ -412,6 +412,22 @@ async function majJournal() {
 
 // ---------------------------------------------------------------- console
 
+function ligneFlux(l) {
+  // une ligne réelle du passage : outil de données, conclusion d'agent, décision, ordre
+  const t = `<span class="f-t">${esc(l.t)}</span>`;
+  const agent = `<span class="f-agent" title="${esc(l.agent || "")}">${esc(l.agent || "")}</span>`;
+  const duree = l.duree != null ? `<span class="f-duree">${l.duree < 10 ? fmt(l.duree, 2) : fmt(l.duree, 0)} s</span>` : "";
+  const icones = { outil: ["✓", "up"], decision: ["◆", "amber"], ordre: ["→", "bleu"], ok: ["✓", "up"], err: ["✗", "down"] };
+  if (l.genre === "ticker") {
+    return `<div class="fl f-ticker">${t}<span class="f-cmd"><span class="p">$</span> tradingagents analyse <b>${esc(l.txt)}</b> <span class="muted">--analystes marché,news,fondamentaux,exaone</span></span></div>`;
+  }
+  const [ico, couleur] = icones[l.genre] || ["·", "muted"];
+  const texte = l.genre === "outil"
+    ? `<span class="f-txt f-ligne-outil"><span>${esc(l.txt)}</span><span class="f-pts"></span>${duree}</span>`
+    : `<span class="f-txt">${esc(l.txt)}${duree ? " " + duree : ""}</span>`;
+  return `<div class="fl g-${esc(l.genre)}">${t}<span class="f-i ${couleur}">${ico}</span>${agent}${texte}</div>`;
+}
+
 async function majConsole() {
   const p = await get("/api/progression"); etat.progression = p; majRobotUI();
   if (prefs.vue !== "complete" || prefs.caches.includes("terminal")) return;
@@ -419,32 +435,39 @@ async function majConsole() {
   const enCours = p.etat === "en_cours" && p.maj && Date.now() - new Date(p.maj) < 15 * 60 * 1000;
   $("t-etat").textContent = enCours ? "● passage en cours" : p.fin ? `dernier passage ${quand(p.fin)}` : "";
   $("b-analyser").disabled = enCours;
-  const r = etat.reglages;
+  const r = etat.reglages, rb = etat.robot;
   const tete = [`<div><span class="p">$</span> robot_du_jour ${enCours ? "<span class='up'>● live</span>" : ""}</div>`];
-  if (r) tete.push(`<div class="muted">  ✓ quick think   ${esc(r.modeles[0])}</div><div class="muted">  ✓ deep think    ${esc(r.modeles[1])}</div><div class="muted">  ✓ analystes     marché, news, fondamentaux, quant EXAONE</div>`);
-  if (p.tickers) {
-    tete.push(`<div class="muted">  tickers : ${p.tickers.map((t) => `${t.statut === "fini" ? "✓" : t.statut === "en_cours" ? "▶" : "·"} ${esc(t.ticker)}`).join("   ")}</div>`);
-    for (const t of p.tickers.filter((x) => x.resume)) tete.push(`<div>  <span class="up">✓</span> ${esc(t.ticker)} · ${esc(t.resume)}</div>`);
-    if (enCours && p.courant) tete.push(`<div class="up">  ▶ ${esc(p.courant)} · ${esc(p.etape || "")}</div>`);
-  } else if (p.dernier) {
-    const d = p.dernier;
-    tete.push(`<div class="muted">  dernier passage : ${esc(quand(d.debut))} · ${esc(d.tickers)} · ${usd(d.cout_usd)}${d.statut && d.statut !== "fini" ? " · " + esc(d.statut) : ""}</div>`);
-    for (const x of d.decisions || []) tete.push(`<div>  <span class="up">✓</span> ${esc(x.ticker)} · ${esc(x.note)} → ${esc(x.action)}${x.qty ? " " + qte(x.qty) : ""} · ${esc(x.statut)}</div>`);
-  } else tete.push(`<div class="muted">  Aucun passage pour l'instant.</div>`);
-  const rb = etat.robot;
-  if (!enCours && rb) {
-    tete.push(rb.actif
-      ? `<div class="up">  ● robot actif · en attente · prochain passage ${esc(textePassage(rb))}</div><div class="muted">    (Windows le lance toutes les 30 min ; il ne travaille que dans sa fenêtre. Rien à faire de ton côté.)</div>`
-      : `<div class="down">  ● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`);
-  }
-  if (c.lignes?.length) tete.push(`<div class="muted">  ── journal du ${esc((c.fichier || "").replace(".log", ""))} ──</div>`);
+  if (r) tete.push(`<div class="muted">  ✓ quick think   ${esc(r.modeles[0])}</div><div class="muted">  ✓ deep think    ${esc(r.modeles[1])}</div><div class="muted">  ✓ données       Yahoo Finance · SEC EDGAR · FRED · Alpaca · EXAONE (local)</div>`);
+  if (p.tickers) tete.push(`<div class="muted">  tickers : ${p.tickers.map((t) => `${t.statut === "fini" ? "✓" : t.statut === "en_cours" ? "▶" : "·"} ${esc(t.ticker)}`).join("   ")}${p.debut ? ` · démarré ${esc(quand(p.debut))}` : ""}</div>`);
   $("t-head").innerHTML = tete.join("");
-  $("t-agents").innerHTML = enCours && p.agents ? `<div class="muted">agents de ${esc(p.courant || "")} :</div>` + p.agents.map((a) =>
-    `<div class="agent ${a.statut}"><span>${a.statut === "fini" ? "✓" : a.statut === "en_cours" ? "▶" : "·"} ${esc(a.libelle)}</span><div class="barre"><i></i></div><span>${a.statut === "fini" ? "fini" : a.statut === "en_cours" ? "en cours" : ""}</span></div>`).join("") : "";
+
+  // le flux réel du dernier passage ; à défaut (anciens passages), son résumé lu dans la base
+  const flux = p.flux || [];
+  let corps = flux.map(ligneFlux).join("");
+  if (!flux.length && p.dernier) {
+    const d = p.dernier;
+    corps = `<div class="muted">  dernier passage : ${esc(quand(d.debut))} · ${esc(d.tickers)} · ${usd(d.cout_usd)}</div>`
+      + (d.decisions || []).map((x) => `<div>  <span class="up">✓</span> ${esc(x.ticker)} · ${esc(x.note)} → ${esc(x.action)}${x.qty ? " " + qte(x.qty) : ""} · ${esc(x.statut)}</div>`).join("");
+  } else if (!flux.length) corps = `<div class="muted">  Aucun passage pour l'instant.</div>`;
+  if (!enCours && rb) {
+    corps += rb.actif
+      ? `<div class="f-attente">  <span class="up">●</span> robot actif · en attente · prochain passage ${esc(textePassage(rb))}</div>`
+      : `<div class="f-attente down">  ● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`;
+  }
+
+  // le graphe des agents : en direct pendant un passage, sinon l'état final du dernier ticker
+  const agents = (p.agents || []).filter((a) => a.statut !== "attente").length ? p.agents : null;
+  const graphe = agents ? `<div class="muted f-titre">${enCours ? "agents au travail" : "graphe des agents · terminé"}${p.courant || p.tickers?.at(-1)?.ticker ? " · " + esc(p.courant || p.tickers.at(-1).ticker) : ""}</div>` + agents.map((a) =>
+    `<div class="agent ${a.statut}"><span>${a.statut === "fini" ? "✓" : a.statut === "en_cours" ? "▶" : "·"} ${esc(a.libelle)}</span><div class="barre"><i></i></div><span>${a.statut === "fini" ? "100 %" : a.statut === "en_cours" ? "en cours" : ""}</span></div>`).join("") : "";
+
   const term = $("term"), enBas = term.scrollTop + term.clientHeight >= term.scrollHeight - 30;
-  $("t-log").innerHTML = (c.lignes || []).slice(-60).map((l) => `<div class="${/ERROR|échec/.test(l) ? "err" : /ACHAT|VENTE|envoyé/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("");
+  $("t-agents").innerHTML = `<div class="t-flux">${corps}</div>${graphe}`;
+  const lignes = (c.lignes || []).slice(-40);
+  $("t-log").innerHTML = lignes.length ? `<details${etat.journalOuvert ? " open" : ""}><summary>journal technique du ${esc((c.fichier || "").replace(".log", ""))} (${lignes.length} lignes)</summary>`
+    + lignes.map((l) => `<div class="${/ERROR|échec/.test(l) ? "err" : /ACHAT|VENTE|envoyé/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("") + "</details>" : "";
+  $("t-log").querySelector("details")?.addEventListener("toggle", (e) => (etat.journalOuvert = e.target.open));
   if (enBas) term.scrollTop = term.scrollHeight;
-  if (majConsole.etaitEnCours && !enCours) { majJournal(); majCompte(); }
+  if (majConsole.etaitEnCours && !enCours) { majJournal(); majCompte(); majStats().catch(() => {}); }
   majConsole.etaitEnCours = enCours;
 }
 

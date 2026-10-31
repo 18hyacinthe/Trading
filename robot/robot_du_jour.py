@@ -140,6 +140,10 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
     if fc.as_of != jour.isoformat():
         log.info("%s : dernière clôture Yahoo au %s, prix en direct Alpaca %s", ticker, fc.as_of, direct)
     niveaux = recaler(fc, direct)  # entrée au prix réel, pas à la clôture de la veille
+    progression.ligne(f"prix en direct Alpaca {direct:,.2f}" if direct else "prix en direct indisponible, clôture Yahoo",
+                      "outil", agent="données")
+    progression.ligne(f"médiane {fc.expected_return:+.1%} · fourchette 80 % {fc.q10:,.2f} → {fc.q90:,.2f} · "
+                      f"hausse {fc.prob_up:.0%} à {fc.horizon} j", "agent", agent="EXAONE Forecast")
     progression.etape("Analyse par l'équipe d'agents")
     detenue = compte.positions[ticker].qty if ticker in compte.positions else 0.0
     cout, rapport = 0.0, ""
@@ -161,6 +165,15 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
 
     progression.etape("Ordre chiffré et garde-fous")
     controles = verifier(p, compte, r)
+    if p.action != "RIEN":
+        ordre = f"{p.action} {p.qty:g} @ {p.prix_ref:,.2f}" + (f" · stop {p.stop:,.2f}" if p.stop else "")             + (f" · objectif {p.objectif:,.2f}" if p.objectif else "")
+        progression.ligne(ordre, "ordre", agent="ordre chiffré")
+        ok = sum(c.ok for c in controles)
+        progression.ligne(f"{ok}/{len(controles)} contrôles OK" + ("" if ok == len(controles) else
+                          " · bloqué : " + ", ".join(c.nom for c in controles if not c.ok)),
+                          "ok" if ok == len(controles) else "err", agent="garde-fous")
+    else:
+        progression.ligne(p.raisons[0] if p.raisons else "aucun ordre", "info", agent="ordre chiffré")
     if p.action == "RIEN":
         res = Resultat("rien")
     elif not autorise(controles):
@@ -174,6 +187,10 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
 
     log.info("%s · note %s → %s %s · %s %s", ticker, p.note, p.action,
              f"{p.qty:g}" if p.qty else "", res.statut, res.detail)
+    progression.ligne({"envoyé": "ordre envoyé à Alpaca", "simulé": "simulation : ordre non envoyé (DRY_RUN)",
+                       "bloqué": "ordre bloqué par les garde-fous", "erreur": f"erreur : {res.detail}",
+                       "rien": "aucun ordre"}.get(res.statut, res.statut) + (f" · {res.detail}" if res.statut == "envoyé" else ""),
+                      {"envoyé": "ordre", "erreur": "err", "bloqué": "err"}.get(res.statut, "info"), agent="Alpaca")
     # le journal d'abord : un ordre envoyé doit toujours être noté, avec son stop et son objectif
     journal.ecrire({
         "jour": jour.isoformat(), "ticker": ticker, "note": p.note,
