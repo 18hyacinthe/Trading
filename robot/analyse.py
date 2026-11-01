@@ -16,6 +16,8 @@ from robot.progression import SuiviAgents
 from robot.risque import est_crypto
 
 ANALYSTES = ("market", "news", "fundamentals", "forecast")
+# la crypto n'a ni bilan ni compte de résultat : l'analyste fondamental n'y trouve rien (appel payé pour rien)
+ANALYSTES_CRYPTO = ("market", "news", "forecast")
 
 
 
@@ -39,7 +41,7 @@ def noter(ticker: str, jour: date, r: Reglages) -> Analyse:
     cfg["quick_think_llm"], cfg["deep_think_llm"] = r.modeles
     cfg["forecast_horizon"] = r.forecast_horizon
     cfg["results_dir"] = str(ROOT / "resultats")
-    ta = TradingAgentsGraph(selected_analysts=ANALYSTES, config=cfg)
+    ta = TradingAgentsGraph(selected_analysts=ANALYSTES_CRYPTO if est_crypto(ticker) else ANALYSTES, config=cfg)
     ta.graph_callbacks = [SuiviAgents()]  # tout le graphe : outils, agents, décisions, pour la console en direct
     # TradingAgents lit les données sur Yahoo, qui écrit BTC-USD là où Alpaca écrit BTC/USD
     symbole = yahoo_symbol(ticker)

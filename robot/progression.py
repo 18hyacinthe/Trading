@@ -72,8 +72,10 @@ def _ecrire(etat: dict) -> None:
         pass
 
 
-def _agents_vides() -> list[dict]:
-    return [{"nom": n, "libelle": lib, "statut": "attente"} for n, lib, _ in ETAPES]
+def _agents_vides(crypto: bool = False) -> list[dict]:
+    # crypto : pas d'analyste fondamental (voir robot/analyse.py)
+    return [{"nom": n, "libelle": lib, "statut": "attente"} for n, lib, _ in ETAPES
+            if not (crypto and n == "Fundamentals Analyst")]
 
 
 def debut_passage(tickers: list[str], dry_run: bool) -> None:
@@ -86,7 +88,7 @@ def debut_passage(tickers: list[str], dry_run: bool) -> None:
 def debut_ticker(ticker: str, etape: str) -> None:
     with _verrou:
         e = _lire()
-        e["courant"], e["etape"], e["agents"] = ticker, etape, _agents_vides()
+        e["courant"], e["etape"], e["agents"] = ticker, etape, _agents_vides(crypto="/" in ticker)
         e["graphe"] = {"debut": _maintenant(), "fin": None, "tokens": 0, "cout": 0.0, "resultat": ""}
         e["equipe"], e["emis"] = [], []
         e.setdefault("flux", []).append({"t": datetime.now().strftime("%H:%M:%S"), "txt": ticker, "genre": "ticker"})

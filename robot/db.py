@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS positions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, horodatage TEXT NOT NULL, ticker TEXT NOT NULL,
     qty REAL, prix_achat REAL, prix REAL, valeur REAL, gain REAL
 );
+CREATE TABLE IF NOT EXISTS filtrages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, horodatage TEXT NOT NULL, jour TEXT NOT NULL,
+    ticker TEXT NOT NULL, groupe TEXT, prix REAL, volume_usd REAL, prob_hausse REAL, mediane_pct REAL,
+    largeur_pct REAL, ratio REAL, score REAL, retenu INTEGER, raison TEXT
+);
+CREATE INDEX IF NOT EXISTS filtrages_horodatage ON filtrages(horodatage);
 CREATE TABLE IF NOT EXISTS verifs (
     decision_id INTEGER PRIMARY KEY REFERENCES decisions(id),
     jour_final TEXT, prix_final REAL, hausse_reelle INTEGER, dans_fourchette INTEGER
@@ -161,13 +167,14 @@ def dernier_achat(ticker: str, chemin: Path | None = None) -> dict | None:
 
 
 def niveaux_actuels(ticker: str, chemin: Path | None = None) -> dict | None:
-    """Stop et objectif posés par le dernier ordre envoyé (achat, ou vente partielle qui a reposé une protection).
+    """Stop et objectif posés par le dernier ordre envoyé (achat, vente partielle qui a reposé une protection,
+    ou stop relevé par le stop suiveur).
 
     Après une fermeture complète, il n'y a plus de niveau en cours.
     """
     with connexion(chemin) as con:
         r = con.execute("""SELECT action, stop, objectif FROM decisions
-                           WHERE ticker = ? AND statut = 'envoyé' AND action IN ('ACHAT', 'VENTE')
+                           WHERE ticker = ? AND statut = 'envoyé' AND action IN ('ACHAT', 'VENTE', 'AJUSTEMENT')
                            ORDER BY horodatage DESC, id DESC LIMIT 1""", (ticker,)).fetchone()
     if not r or r["stop"] is None:
         return None
@@ -177,7 +184,10 @@ def niveaux_actuels(ticker: str, chemin: Path | None = None) -> dict | None:
 def deja_analyses(jour: str, chemin: Path | None = None) -> set[str]:
     """Tickers déjà décidés ce jour-là (par le passage automatique ou le bouton « Analyser »)."""
     with connexion(chemin) as con:
-        return {r[0] for r in con.execute("SELECT DISTINCT ticker FROM decisions WHERE jour = ?", (jour,))}
+        # un stop relevé par le robot n'est pas une analyse : la position reste à réévaluer par les agents
+        # une vente à l'horizon non exécutée (bloquée, en erreur) non plus : la position garde son analyse du jour
+        return {r[0] for r in con.execute("""SELECT DISTINCT ticker FROM decisions WHERE jour = ? AND action != 'AJUSTEMENT'
+                                             AND NOT (note = 'Horizon atteint' AND statut != 'envoyé')""", (jour,))}
 
 
 def dernier_passage(chemin: Path | None = None) -> dict | None:
@@ -233,11 +243,12 @@ def synchroniser_ordres(tc, tickers: tuple[str, ...] = (), chemin: Path | None =
     from alpaca.trading.enums import QueryOrderStatus
     from alpaca.trading.requests import GetOrdersRequest
 
-    nom = {t.replace("/", ""): t for t in tickers}
+    from robot.compte import symbole_robot
+
     lignes = []
 
     def ajouter(o, parent=None):
-        sym = nom.get(o.symbol.replace("/", ""), o.symbol)
+        sym = symbole_robot(o.symbol, o.asset_class)
         lignes.append((str(o.id), parent, sym, o.side.value if o.side else None,
                        o.order_type.value if o.order_type else None, o.order_class.value if o.order_class else None,
                        _f(o.qty), _f(o.filled_qty), _f(o.filled_avg_price), _f(o.stop_price), _f(o.limit_price),
@@ -248,23 +259,28 @@ def synchroniser_ordres(tc, tickers: tuple[str, ...] = (), chemin: Path | None =
     for o in tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, limit=500, nested=True)):
         ajouter(o)
     with connexion(chemin) as con:
+        # lecture et écriture dans une même transaction verrouillée : le robot et le tableau de bord synchronisent
+        # tous les deux, un stop touché ne doit être signalé qu'une fois
+        con.execute("BEGIN IMMEDIATE")
         avant = {r["id"]: r["statut"] for r in con.execute("SELECT id, statut FROM ordres")}
-    _signaler_sorties(lignes, avant, chemin)
-    with connexion(chemin) as con:
         con.executemany("""INSERT INTO ordres (id, parent_id, ticker, cote, type, classe, qty, qty_executee,
                 prix_execution, stop_price, limit_price, statut, cree, execute, maj)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET qty_executee = excluded.qty_executee,
                 prix_execution = excluded.prix_execution, statut = excluded.statut,
                 execute = excluded.execute, maj = excluded.maj""", lignes)
+    _signaler_sorties(lignes, avant, chemin)
     return len(lignes)
 
 
 def _signaler_sorties(lignes: list[tuple], avant: dict, chemin: Path | None) -> None:
     """Un stop ou un objectif vient d'être exécuté chez Alpaca : une ligne dans la console, avec le résultat."""
-    from robot import progression
+    from robot import progression, sante
 
-    recent = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    if not avant:
+        return  # tout premier import : l'historique n'est pas « nouveau »
+    # un ordre jamais vu mais exécuté dans les 7 derniers jours (PC éteint, stop reposé sous un nouvel identifiant)
+    recent = (datetime.now(UTC) - timedelta(days=7)).isoformat()
     for (oid, _parent, ticker, cote, type_, _classe, _q, qty, prix, _stop, _limite, statut, _cree, execute, _maj) in lignes:
         if cote != "sell" or statut != "filled" or type_ not in ("stop", "stop_limit", "limit") or not prix:
             continue
@@ -278,13 +294,16 @@ def _signaler_sorties(lignes: list[tuple], avant: dict, chemin: Path | None) -> 
         quoi = "stop touché" if type_ in ("stop", "stop_limit") else "objectif touché"
         progression.ligne(f"{quoi} {prix:,.2f} · {qty:g} {ticker} vendu{resultat}",
                           "ordre" if quoi == "objectif touché" else "err", agent="Alpaca")
+        sante.notifier(f"{ticker} : {quoi}", f"{qty:g} vendu à {prix:,.2f}{resultat}",
+                       tags=("dart",) if quoi == "objectif touché" else ("stop_sign",))
 
 
 def photo_compte(tc, tickers: tuple[str, ...] = (), prix_spy: float | None = None,
                  chemin: Path | None = None) -> None:
     """Une photo du compte par jour de New York (la dernière de la journée remplace les précédentes)."""
     a = tc.get_account()
-    nom = {t.replace("/", ""): t for t in tickers}
+    from robot.compte import symbole_robot
+
     jour = datetime.now(NY).date().isoformat()
     with connexion(chemin) as con:
         con.execute("""INSERT INTO soldes (jour, capital, cash, veille, spy, maj) VALUES (?, ?, ?, ?, ?, ?)
@@ -294,9 +313,36 @@ def photo_compte(tc, tickers: tuple[str, ...] = (), prix_spy: float | None = Non
         maintenant = _maintenant()
         con.executemany("""INSERT INTO positions (horodatage, ticker, qty, prix_achat, prix, valeur, gain)
                            VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        [(maintenant, nom.get(p.symbol, p.symbol), float(p.qty), float(p.avg_entry_price),
+                        [(maintenant, symbole_robot(p.symbol, p.asset_class), float(p.qty), float(p.avg_entry_price),
                           float(p.current_price), float(p.market_value), float(p.unrealized_pl))
                          for p in tc.get_all_positions()])
+
+
+# --- filtre EXAONE ------------------------------------------------------------------
+
+COLONNES_FILTRE = ("ticker", "groupe", "prix", "volume_usd", "prob_hausse", "mediane_pct", "largeur_pct",
+                   "ratio", "score", "retenu", "raison")
+
+
+def enregistrer_filtrage(jour: str, lignes: list[dict], chemin: Path | None = None) -> None:
+    horodatage = _maintenant()
+    with connexion(chemin) as con:
+        con.executemany(f"""INSERT INTO filtrages (horodatage, jour, {", ".join(COLONNES_FILTRE)})
+                            VALUES (?, ?, {", ".join("?" * len(COLONNES_FILTRE))})""",
+                        [(horodatage, jour, *(int(x[c]) if c == "retenu" else x.get(c) for c in COLONNES_FILTRE))
+                         for x in lignes])
+
+
+def dernier_filtrage(chemin: Path | None = None) -> dict:
+    """Le dernier crible : retenus d'abord, puis par score décroissant, puis les écartés."""
+    with connexion(chemin) as con:
+        h = con.execute("SELECT MAX(horodatage) FROM filtrages").fetchone()[0]
+        if not h:
+            return {"horodatage": None, "lignes": []}
+        lignes = [dict(r) for r in con.execute(
+            """SELECT * FROM filtrages WHERE horodatage = ?
+               ORDER BY retenu DESC, score IS NULL, score DESC, prob_hausse DESC""", (h,))]
+    return {"horodatage": h, "lignes": lignes}
 
 
 # --- vérification des prévisions EXAONE -------------------------------------------

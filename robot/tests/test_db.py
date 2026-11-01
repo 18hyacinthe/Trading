@@ -53,3 +53,28 @@ def test_monthly_profit_chains_from_starting_capital(tmp_path):
                         [("2026-11-02", 100_500), ("2026-11-30", 101_000), ("2026-12-31", 100_000)])
     s = db.statistiques(100_000, chemin=base)
     assert [(m["mois"], m["profit"]) for m in s["par_mois"]] == [("2026-11", 1_000), ("2026-12", -1_000)]
+
+
+def test_a_filled_stop_is_signalled_once_even_with_two_synchronisers(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace as NS
+
+    from robot import progression, sante
+
+    base, signaux = tmp_path / "t.db", []
+    monkeypatch.setattr(progression, "ligne", lambda *a, **k: None)
+    monkeypatch.setattr(sante, "notifier", lambda titre, *a, **k: signaux.append(titre))
+
+    def ordre(oid, cote, type_, statut, prix):
+        return NS(id=oid, symbol="NVDA", asset_class="us_equity", side=NS(value=cote), order_type=NS(value=type_),
+                  order_class=None, qty="10", filled_qty="10" if statut == "filled" else "0",
+                  filled_avg_price=prix, stop_price=None, limit_price=None, status=NS(value=statut),
+                  created_at=datetime.now(UTC), filled_at=datetime.now(UTC) if statut == "filled" else None, legs=None)
+
+    achat = ordre("a", "buy", "market", "filled", "200")
+    tc = NS(get_orders=lambda req: [achat, ordre("s", "sell", "stop", "new", None)])
+    db.synchroniser_ordres(tc, chemin=base)                      # premier import : rien de « nouveau »
+    tc.get_orders = lambda req: [achat, ordre("s", "sell", "stop", "filled", "190")]
+    db.synchroniser_ordres(tc, chemin=base)                      # le robot voit le stop touché
+    db.synchroniser_ordres(tc, chemin=base)                      # le tableau de bord, juste après
+    assert signaux == ["NVDA : stop touché"]

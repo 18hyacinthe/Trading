@@ -8,6 +8,12 @@ que RISQUE_PAR_TRADE_PCT du capital si le stop est touché.
 
 Le robot ne vend pas à découvert : une note baissière réduit ou ferme une
 position existante, et ne fait rien sinon.
+
+Une note vient d'un LLM : relancée, la même analyse peut donner une autre note.
+Aucune décision ne repose donc sur elle seule. Un achat exige l'accord d'EXAONE
+(modèle déterministe) ; une vente qu'EXAONE contredit (hausse probable) est
+ramenée d'un cran : Sell → vente de la moitié, Underweight → on garde. Le stop,
+lui, reste en place et protège la position quoi qu'il arrive.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ from robot.config import Reglages
 
 # Part du plafond par ligne visée selon la note
 CONVICTION = {"Buy": 1.0, "Overweight": 0.6}
+# Note baissière contredite par EXAONE : un cran de moins
+RETROGRADATION = {"Sell": "Underweight", "Underweight": "Hold"}
 # En dessous de cet écart (en % du capital), on ne retouche pas une position
 ECART_MIN_PCT = 0.5
 
@@ -101,6 +109,11 @@ def proposer(ticker: str, note: str, fc: Prevision, compte: Compte, r: Reglages)
     if actuelle:
         p.stop_actuel, p.objectif_actuel = actuelle.stop, actuelle.objectif
 
+    if note in RETROGRADATION and actuelle and actuelle.qty > 0 and facteur_prevision(fc.prob_up) == 1.0:
+        p.raisons.append(f"Note {note}, mais EXAONE prévoit une hausse probable ({fc.prob_up:.0%}) : les deux modèles "
+                         f"divergent, la note est ramenée à {RETROGRADATION[note]}.")
+        note = RETROGRADATION[note]
+
     if note == "Sell":
         if actuelle and actuelle.qty > 0:
             p.action, p.qty = "VENTE", actuelle.qty
@@ -115,8 +128,10 @@ def proposer(ticker: str, note: str, fc: Prevision, compte: Compte, r: Reglages)
             p.action, p.qty = "VENTE", moitie
             if moitie < actuelle.qty:
                 # le reste garde une protection : le stop du jour (q10) s'il est sous le prix, sinon l'ancien,
-                # et l'objectif déjà posé s'il est toujours au-dessus du prix
+                # jamais plus bas qu'un stop déjà relevé (stop suiveur) ; l'objectif déjà posé s'il est au-dessus du prix
                 p.stop = arrondir_prix(fc.q10) if fc.q10 < fc.last_price else actuelle.stop
+                if actuelle.stop and p.stop and actuelle.stop > p.stop:
+                    p.stop = actuelle.stop
                 if actuelle.objectif and actuelle.objectif > fc.last_price:
                     p.objectif = actuelle.objectif
             p.raisons.append("Note Underweight : vente de la moitié de la position.")

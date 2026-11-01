@@ -19,16 +19,20 @@ def client(r: Reglages) -> TradingClient:
     return TradingClient(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"], paper=True)
 
 
+def symbole_robot(symbole: str, classe=None) -> str:
+    """Le symbole tel que le robot l'écrit : BTC/USD pour la crypto, même quand Alpaca renvoie BTCUSD (positions)."""
+    crypto = classe is not None and str(getattr(classe, "value", classe)).lower() == "crypto"
+    if crypto and "/" not in symbole and symbole.endswith("USD") and len(symbole) > 3:
+        return f"{symbole[:-3]}/USD"
+    return symbole
+
+
 def lire_compte(tc: TradingClient, r: Reglages) -> Compte:
     acct = tc.get_account()
     capital, veille = float(acct.equity), float(acct.last_equity)
-    # Alpaca écrit BTCUSD dans les positions et BTC/USD dans les ordres ; le .env écrit BTC/USD
-    nom = {t.replace("/", ""): t for t in r.tickers}
-    ticker = lambda sym: nom.get(sym.replace("/", ""), sym)  # noqa: E731
-
     positions = {}
     for pos in tc.get_all_positions():
-        t = ticker(pos.symbol)
+        t = symbole_robot(pos.symbol, pos.asset_class)
         niveaux = db.niveaux_actuels(t) or {}
         positions[t] = Position(qty=float(pos.qty), valeur=float(pos.market_value),
                                 stop=niveaux.get("stop"), objectif=niveaux.get("objectif"))
@@ -38,7 +42,7 @@ def lire_compte(tc: TradingClient, r: Reglages) -> Compte:
     for o in tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)):
         if o.side != OrderSide.BUY:
             continue
-        t = ticker(o.symbol)
+        t = symbole_robot(o.symbol, o.asset_class)
         reste = float(o.qty or 0) - float(o.filled_qty or 0)
         prix = float(o.limit_price or 0) or _prix_reference(t, positions)
         en_attente[t] = en_attente.get(t, 0.0) + reste * prix

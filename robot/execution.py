@@ -15,7 +15,9 @@ Avec DRY_RUN=true, les ordres sont construits et validés mais pas envoyés.
 from __future__ import annotations
 
 import logging
+import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from alpaca.trading.client import TradingClient
@@ -25,13 +27,15 @@ from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
     MarketOrderRequest,
+    ReplaceOrderRequest,
     StopLimitOrderRequest,
     StopLossRequest,
     StopOrderRequest,
     TakeProfitRequest,
 )
 
-from robot.config import Reglages
+from robot import sante
+from robot.config import ROOT, Reglages
 from robot.risque import Proposition, arrondir_prix, arrondir_qty, est_crypto
 
 log = logging.getLogger("robot")
@@ -39,6 +43,20 @@ log = logging.getLogger("robot")
 # Un stop-limit crypto vend jusqu'à 3 % sous le stop, pour rester exécutable si le prix décroche vite
 MARGE_STOP_LIMIT = 0.03
 STATUTS_FINAUX = {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
+# présent pendant qu'un ordre part ou qu'une protection est reposée : le bouton « Arrêter » attend sa disparition
+# avant d'arrêter le processus (un arrêt brutal à ce moment laisserait une position sans stop)
+SECTION_CRITIQUE = ROOT / "resultats" / "etat" / "ordre_en_cours.txt"
+
+
+@contextmanager
+def section_critique(quoi: str):
+    SECTION_CRITIQUE.parent.mkdir(parents=True, exist_ok=True)
+    SECTION_CRITIQUE.write_text(f"{os.getpid()} {quoi}", encoding="utf-8")
+    try:
+        yield
+    finally:
+        SECTION_CRITIQUE.unlink(missing_ok=True)
+
 
 
 @dataclass
@@ -98,6 +116,30 @@ def ordres_ouverts(tc: TradingClient, ticker: str) -> list:
     return sortie
 
 
+def niveaux_ouverts(tc: TradingClient, ticker: str) -> tuple[float | None, float | None]:
+    """Le stop et l'objectif réellement posés chez Alpaca (ordres de vente ouverts), ou None."""
+    ventes = [o for o in ordres_ouverts(tc, ticker) if o.side == OrderSide.SELL]
+    stops = [float(o.stop_price) for o in ventes if o.stop_price]
+    objectifs = [float(o.limit_price) for o in ventes if o.limit_price and not o.stop_price]
+    return (max(stops) if stops else None), (min(objectifs) if objectifs else None)
+
+
+def _reproteger(tc: TradingClient, ticker: str, qty: float, stop: float | None, objectif: float | None,
+                pourquoi: str) -> bool:
+    """Repose la protection après un échec ; alerte urgente si c'est impossible (ou si aucun stop n'est connu)."""
+    if not stop:
+        sante.position_sans_stop(ticker, f"{pourquoi}, et aucun stop connu à reposer")
+        return False
+    try:
+        tc.submit_order(_protection(ticker, arrondir_qty(ticker, qty), stop, objectif))
+        log.warning("%s : %s, stop %s reposé", ticker, pourquoi, stop)
+        return True
+    except Exception:
+        log.exception("%s : %s, ET stop %s impossible à reposer", ticker, pourquoi, stop)
+        sante.position_sans_stop(ticker, f"{pourquoi}, et stop {stop} impossible à reposer")
+        return False
+
+
 def _annuler_ventes_ouvertes(tc: TradingClient, ticker: str, delai: int = 20) -> int:
     """Annule les stops/objectifs du ticker et attend qu'Alpaca les confirme annulés.
 
@@ -138,6 +180,13 @@ def _qty_detenue(tc: TradingClient, ticker: str) -> float:
 def executer(tc: TradingClient, p: Proposition, r: Reglages, qty_detenue: float = 0.0) -> Resultat:
     if p.action == "RIEN":
         return Resultat("rien")
+    if r.dry_run:
+        return _executer(tc, p, r, qty_detenue)
+    with section_critique(f"{p.action} {p.ticker}"):
+        return _executer(tc, p, r, qty_detenue)
+
+
+def _executer(tc: TradingClient, p: Proposition, r: Reglages, qty_detenue: float) -> Resultat:
     if p.action == "ACHAT":
         return _executer_achat(tc, p, r)
     return _executer_vente(tc, p, r, qty_detenue)
@@ -158,20 +207,71 @@ def _executer_achat(tc: TradingClient, p: Proposition, r: Reglages) -> Resultat:
             tc.cancel_order_by_id(o.id)  # un achat qui traîne pourrait s'exécuter plus tard, sans stop
         except Exception:
             pass
-        res.statut = "erreur"
-        res.detail += f" ; non exécuté en 30 s ({o.status.value}), ordre annulé"
-        return res
+        o = _attendre_execution(tc, o.id, 10)
+        if not float(o.filled_qty or 0):
+            res.statut = "erreur"
+            res.detail += f" ; non exécuté en 30 s ({o.status.value}), ordre annulé"
+            return res
+        # exécuté en partie : la partie achetée est bien détenue, elle doit avoir son stop
+        res.detail += f" ; exécuté en partie ({float(o.filled_qty):g} sur {p.qty:g}), reste annulé"
     # L'achat est fait : quoi qu'il arrive ensuite, il est noté « envoyé » pour garder son stop et son objectif.
+    # Un renfort ne baisse jamais un stop déjà relevé (stop suiveur) : le plus haut des deux protège tout.
+    stop = max(p.stop, p.stop_actuel) if p.stop_actuel else p.stop
     try:
         _annuler_ventes_ouvertes(tc, p.ticker)  # l'ancien stop réserve une partie des jetons
         detenue = arrondir_qty(p.ticker, _qty_detenue(tc, p.ticker))  # frais crypto prélevés en crypto
-        s = tc.submit_order(_stop_vente(p.ticker, detenue, p.stop))
+        s = tc.submit_order(_stop_vente(p.ticker, detenue, stop))
         res.ordres.append(str(s.id))
-        res.detail += f" ; stop-limit {p.stop} posé sur {detenue:g}"
+        res.detail += f" ; stop-limit {stop} posé sur {detenue:g}"
     except Exception as exc:
         log.exception("%s : stop non posé après l'achat", p.ticker)
+        sante.position_sans_stop(p.ticker, f"achat fait mais stop refusé ({exc.__class__.__name__})")
         res.detail += f" ; ATTENTION stop non posé ({exc.__class__.__name__}: {exc})"
     return res
+
+
+def relever_stop(tc: TradingClient, ticker: str, stop: float, qty: float, objectif: float | None,
+                 r: Reglages) -> Resultat:
+    """Remonte le stop de protection (stop suiveur), sans jamais laisser la position découverte.
+
+    D'abord une modification en place de l'ordre stop (ou de la jambe stop du bracket) ; si Alpaca la refuse,
+    l'ancienne protection est annulée et une nouvelle est posée (stop + objectif liés pour les actions).
+    """
+    if r.dry_run:
+        return Resultat("simulé", detail=f"stop {ticker} relevé à {arrondir_prix(stop)} (non envoyé)")
+    with section_critique(f"stop {ticker}"):
+        return _relever_stop(tc, ticker, stop, qty, objectif)
+
+
+def _relever_stop(tc: TradingClient, ticker: str, stop: float, qty: float, objectif: float | None) -> Resultat:
+    stops = [o for o in ordres_ouverts(tc, ticker) if o.side == OrderSide.SELL and o.stop_price]
+    if not stops:
+        # plus aucun stop chez Alpaca (refusé, annulé à la main, passage interrompu) : on le pose au nouveau niveau
+        if _reproteger(tc, ticker, qty, stop, objectif, "aucun stop ouvert trouvé"):
+            sante.notifier(f"{ticker} : stop manquant reposé", f"Aucun stop n'était posé ; stop {arrondir_prix(stop)} "
+                           "posé par le robot.", "high", ("warning",))
+            return Resultat("envoyé", detail=f"stop manquant : protection posée à {arrondir_prix(stop)}")
+        return Resultat("erreur", detail="aucun stop ouvert, et protection impossible à poser")
+    try:
+        ids = []
+        for o in stops:
+            limite = arrondir_prix(stop * (1 - MARGE_STOP_LIMIT)) if o.limit_price else None
+            ids.append(str(tc.replace_order_by_id(o.id, ReplaceOrderRequest(stop_price=arrondir_prix(stop),
+                                                                             limit_price=limite)).id))
+        return Resultat("envoyé", ids, f"stop modifié en place à {arrondir_prix(stop)}")
+    except Exception as exc:
+        log.warning("%s : modification du stop refusée (%s), protection reposée", ticker, exc)
+    ancien = max(float(o.stop_price) for o in stops)
+    detenue = arrondir_qty(ticker, qty)
+    try:
+        _annuler_ventes_ouvertes(tc, ticker)
+        o = tc.submit_order(_protection(ticker, detenue, stop, objectif))
+        return Resultat("envoyé", [str(o.id)], f"protection reposée : stop {arrondir_prix(stop)}"
+                        + (f", objectif {arrondir_prix(objectif)}" if objectif and not est_crypto(ticker) else ""))
+    except Exception:
+        log.exception("%s : nouveau stop refusé", ticker)
+        _reproteger(tc, ticker, detenue, ancien, objectif, "stop suiveur refusé")
+        raise
 
 
 def _executer_vente(tc: TradingClient, p: Proposition, r: Reglages, qty_detenue: float) -> Resultat:
@@ -179,34 +279,35 @@ def _executer_vente(tc: TradingClient, p: Proposition, r: Reglages, qty_detenue:
     if r.dry_run:
         return Resultat("simulé", detail=f"VENTE {'totale' if totale else f'{p.qty:g}'} {p.ticker}")
     symbole = p.ticker.replace("/", "")
-    annules = _annuler_ventes_ouvertes(tc, p.ticker)
+    # les niveaux réellement posés chez Alpaca, lus avant de les annuler : c'est eux qu'on repose en cas d'échec
+    stop_pose, objectif_pose = niveaux_ouverts(tc, p.ticker)
+    stop_connu, objectif_connu = p.stop_actuel or stop_pose, p.objectif_actuel or objectif_pose
     try:
+        annules = _annuler_ventes_ouvertes(tc, p.ticker)
         if totale:
             o = tc.close_position(symbole)
         else:
             o = tc.close_position(symbole, ClosePositionRequest(qty=str(p.qty)))
     except Exception:
-        # la vente a échoué : on ne laisse pas la position sans protection
-        if p.stop_actuel:
-            try:
-                tc.submit_order(_protection(p.ticker, arrondir_qty(p.ticker, qty_detenue), p.stop_actuel,
-                                            p.objectif_actuel))
-                log.warning("%s : vente refusée, stop %s reposé", p.ticker, p.stop_actuel)
-            except Exception:
-                log.exception("%s : vente refusée ET stop impossible à reposer", p.ticker)
+        # annulation ou vente en échec : on ne laisse pas la position sans protection
+        _reproteger(tc, p.ticker, qty_detenue, stop_connu, objectif_connu, "vente en échec")
         raise
     if totale:
         return Resultat("envoyé", [str(o.id)], f"fermeture de {p.ticker} ({annules} ordre(s) stop/objectif annulé(s))")
 
     res = Resultat("envoyé", [str(o.id)], f"VENTE {p.qty:g} {p.ticker}")
     reste = arrondir_qty(p.ticker, qty_detenue - p.qty)
-    stop = p.stop or p.stop_actuel
-    if reste > 0 and stop:
+    stop = p.stop or stop_connu
+    if reste > 0 and not stop:
+        sante.position_sans_stop(p.ticker, f"vente partielle faite, reste de {reste:g} sans stop connu")
+        res.detail += " ; ATTENTION reste sans stop"
+    elif reste > 0:
         try:
             s = tc.submit_order(_protection(p.ticker, reste, stop, p.objectif))
             res.ordres.append(str(s.id))
             res.detail += f" ; reste {reste:g} protégé (stop {stop}" + (f", objectif {p.objectif})" if p.objectif else ")")
         except Exception as exc:
             log.exception("%s : protection du reste impossible", p.ticker)
+            sante.position_sans_stop(p.ticker, f"vente partielle faite, reste de {reste:g} sans stop")
             res.detail += f" ; ATTENTION reste sans stop ({exc.__class__.__name__}: {exc})"
     return res
