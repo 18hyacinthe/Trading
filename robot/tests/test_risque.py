@@ -69,8 +69,18 @@ def test_hold_and_review_do_nothing():
 
 def test_sell_closes_and_underweight_halves_an_existing_position():
     compte = replace(VIDE, positions={"NVDA": Position(qty=40, valeur=8_000)})
-    assert proposer("NVDA", "Sell", FC(), compte, R).qty == 40
-    assert proposer("NVDA", "Underweight", FC(), compte, R).qty == 20
+    baisse = FC(prob_up=0.40)
+    assert proposer("NVDA", "Sell", baisse, compte, R).qty == 40
+    assert proposer("NVDA", "Underweight", baisse, compte, R).qty == 20
+
+
+def test_bearish_note_contradicted_by_exaone_is_downgraded_one_notch():
+    compte = replace(VIDE, positions={"NVDA": Position(qty=40, valeur=8_000, stop=180.0)})
+    vente = proposer("NVDA", "Sell", FC(prob_up=0.70), compte, R)
+    assert (vente.action, vente.qty, vente.note) == ("VENTE", 20, "Sell")   # la moitié, le reste garde un stop
+    assert vente.stop == 192.31 and "divergent" in vente.raisons[0]
+    assert proposer("NVDA", "Underweight", FC(prob_up=0.70), compte, R).action == "RIEN"
+    assert proposer("NVDA", "Sell", FC(prob_up=0.50), compte, R).qty == 40   # sans signal EXAONE : vente totale
 
 
 def test_no_short_selling():
@@ -128,8 +138,13 @@ def test_stock_orders_are_blocked_while_new_york_is_closed_but_not_crypto():
 
 def test_underweight_keeps_a_stop_and_the_old_target_on_the_remainder():
     compte = replace(VIDE, positions={"NVDA": Position(qty=40, valeur=8_000, stop=180.0, objectif=230.0)})
-    p = proposer("NVDA", "Underweight", FC(), compte, R)
+    p = proposer("NVDA", "Underweight", FC(prob_up=0.50), compte, R)
     assert (p.qty, p.stop, p.objectif, p.stop_actuel) == (20, 192.31, 230.0, 180.0)
+
+
+def test_underweight_never_lowers_a_trailed_stop():
+    compte = replace(VIDE, positions={"NVDA": Position(qty=40, valeur=8_000, stop=200.0)})
+    assert proposer("NVDA", "Underweight", FC(prob_up=0.50), compte, R).stop == 200.0   # et non q10 = 192,31
 
 
 def test_live_price_shifts_stop_and_target_by_the_same_percentage():

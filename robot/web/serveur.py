@@ -9,13 +9,16 @@ est le bouton « Analyser », qui lance le robot sur un ticker après confirmati
 
 from __future__ import annotations
 
+import hashlib
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from alpaca.data.enums import DataFeed
@@ -29,8 +32,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from robot import config, db, marche, progression
-from robot.compte import client
+from robot import config, db, marche, performance, progression, sante
+from robot.compte import client, symbole_robot
 from robot.risque import est_crypto
 
 NY = ZoneInfo("America/New_York")
@@ -87,10 +90,6 @@ def _tickers() -> tuple[str, ...]:
     return config.charger().tickers  # relu à chaque fois : un ticker ajouté au .env apparaît sans redémarrer
 
 
-def _ticker_de(symbole: str) -> str:
-    return next((t for t in _tickers() if t.replace("/", "") == symbole.replace("/", "")), symbole)
-
-
 # --- Compte, positions, réglages -------------------------------------------------
 
 @app.get("/api/compte")
@@ -100,7 +99,7 @@ def compte():
         capital, veille = float(a.equity), float(a.last_equity)
         positions = []
         for p in tc.get_all_positions():
-            t = _ticker_de(p.symbol)
+            t = symbole_robot(p.symbol, p.asset_class)
             achat = db.niveaux_actuels(t) or {}
             positions.append({
                 "ticker": t, "qty": float(p.qty), "prix_achat": float(p.avg_entry_price),
@@ -109,7 +108,7 @@ def compte():
                 "stop": achat.get("stop"), "objectif": achat.get("objectif"),
             })
         return {"capital": capital, "veille": veille, "cash": float(a.cash),
-                "jour_pct": (capital / veille - 1) if veille else 0.0,
+                "jour_pct": (capital / veille - 1) if veille else 0.0,  # compte neuf : pas encore de solde de la veille
                 "total_pct": capital / config.charger().capital_depart - 1, "positions": positions}
     return cache("compte", 5, calcul)
 
@@ -129,6 +128,11 @@ def reglages():
         "max_perte_jour_pct": rr.max_perte_jour_pct, "risque_par_trade_pct": rr.risque_par_trade_pct,
         "cout_mois": round(cout_mois, 2), "cout_total": round(cout_total, 2),
         "capital_depart": rr.capital_depart,
+        "filtre": {"actif": rr.filtre, "univers_actions": rr.univers_actions, "candidats_max": rr.candidats_max,
+                   "prob_hausse_min": rr.prob_hausse_min, "prix_min": rr.prix_min, "volume_min_usd": rr.volume_min_usd,
+                   "ratio_gain_risque_min": rr.ratio_gain_risque_min},
+        "gestion": {"sortie_horizon": rr.sortie_horizon, "horizon": rr.forecast_horizon, "stop_suiveur": rr.stop_suiveur,
+                    "correlation_max": rr.correlation_max},
     }
 
 
@@ -152,6 +156,7 @@ def watchlist():
         tickers = _tickers()
         sections = [("Tes tickers (robot)", t, t) for t in tickers] + [x for x in REPERES if x[1] not in tickers]
         snaps = marche.snapshots([sym for _, sym, _ in sections])
+        ouvert = cache("horloge-brute", 30, tc.get_clock).is_open
         lignes = []
         for section, t, nom in sections:
             s = snaps.get(t)
@@ -159,10 +164,17 @@ def watchlist():
             if not s or (s.latest_trade is None and s.latest_quote is None):
                 lignes.append(base | {"prix": None, "var": None})
                 continue
-            prix = marche.dernier_prix(s)
+            prix, hors = marche.dernier_prix(s), None
             ref = s.previous_daily_bar.close if s.previous_daily_bar else None
+            if not est_crypto(t) and not ouvert and s.daily_bar:
+                # bourse fermée : la clôture et la variation de la dernière séance, comme chez un courtier ;
+                # les échanges hors séance (avant ouverture, après clôture, nuit) sont affichés à part
+                cloture = float(s.daily_bar.close)
+                if prix and abs(prix / cloture - 1) >= 0.0005:
+                    hors = {"prix": prix, "var": prix / cloture - 1}
+                prix = cloture
             q = s.latest_quote
-            lignes.append(base | {"prix": prix, "var": (prix / ref - 1) if ref else None,
+            lignes.append(base | {"prix": prix, "var": (prix / ref - 1) if ref and prix else None, "hors_seance": hors,
                                   "achat": float(q.bid_price) if q and q.bid_price else None,
                                   "vente": float(q.ask_price) if q and q.ask_price else None})
         return lignes
@@ -180,13 +192,43 @@ def bougies(ticker: str, tf: str = "15Min"):
         frame = TimeFrame(n, UNITES[unite])
         if est_crypto(ticker):
             res = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=ticker, timeframe=frame, start=debut))
-        else:
-            res = actions_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=ticker, timeframe=frame,
-                                                               start=debut, feed=DataFeed.IEX))
-        barres = res.data.get(ticker, [])[-400:]
-        return [{"time": int(b.timestamp.timestamp()), "open": b.open, "high": b.high, "low": b.low,
-                 "close": b.close, "volume": b.volume} for b in barres]
+            return [_bougie(b) for b in res.data.get(ticker, [])[-400:]]
+        return [_bougie(b) for b in _barres_actions(ticker, frame, debut, unite != "D", timedelta(minutes=n) if unite == "Min"
+                                                     else timedelta(hours=n))][-400:]
     return cache(f"bougies:{ticker}:{tf}", 10, calcul)
+
+
+def _bougie(b, volume=True) -> dict:
+    return {"time": int(b.timestamp.timestamp()), "open": b.open, "high": b.high, "low": b.low,
+            "close": b.close, "volume": b.volume if volume else None}
+
+
+def _en_seance(debut: datetime, duree: timedelta) -> bool:
+    """La bougie chevauche la séance régulière de New York (9 h 30 – 16 h, en semaine)."""
+    ny = debut.astimezone(NY)
+    ouverture, cloture = ny.replace(hour=9, minute=30, second=0), ny.replace(hour=16, minute=0, second=0)
+    return ny.weekday() < 5 and ny < cloture and ny + duree > ouverture
+
+
+def _barres_actions(ticker: str, frame, debut: datetime, intraday: bool, duree: timedelta) -> list:
+    """Bougies des actions : SIP (toutes les bourses, vrais volumes) jusqu'à il y a 16 min, gratuit avec ce délai ;
+    puis IEX en temps réel pour les dernières minutes, sans volume (IEX ne voit que 2 à 3 % des échanges).
+    Intraday : séance régulière seulement, comme la clôture affichée et la prévision EXAONE."""
+    def demander(feed, fin=None):
+        return actions_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=ticker, timeframe=frame, start=debut,
+                                                            end=fin, feed=feed)).data.get(ticker, [])
+    try:
+        sip = demander(DataFeed.SIP, datetime.now(UTC) - timedelta(minutes=16))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Bougies SIP indisponibles pour {ticker} ({exc}) : flux IEX seul")
+        return demander(DataFeed.IEX)
+    if intraday:
+        sip = [b for b in sip if _en_seance(b.timestamp, duree)]
+    fin_sip = sip[-1].timestamp if sip else debut
+    queue = [b for b in demander(DataFeed.IEX) if b.timestamp > fin_sip]
+    if intraday:
+        queue = [b for b in queue if _en_seance(b.timestamp, duree)]
+    return sip + [SimpleNamespace(**_bougie(b, volume=False) | {"timestamp": b.timestamp}) for b in queue]
 
 
 @app.get("/api/prevision")
@@ -252,6 +294,44 @@ def historique():
     return cache("historique", 300, calcul)
 
 
+@app.get("/api/performance")
+def performance_robot():
+    """Journal des trades et indicateurs standards (Sharpe, drawdown, espérance…), calculés sur la base locale."""
+    def calcul():
+        with db.connexion() as con:
+            ordres = [dict(r) for r in con.execute("SELECT * FROM ordres WHERE qty_executee > 0 AND prix_execution IS NOT NULL")]
+            soldes = [dict(r) for r in con.execute("SELECT jour, capital, spy FROM soldes ORDER BY jour")]
+            latents = {r["ticker"]: dict(r) for r in con.execute(
+                "SELECT * FROM positions WHERE horodatage = (SELECT MAX(horodatage) FROM positions)")}
+        trades = performance.reconstituer_trades(ordres, db.decisions(1000), latents)
+        return {"trades": trades, "resume": performance.resume_trades(trades),
+                "capital": performance.resume_capital(soldes, config.charger().capital_depart)}
+    return cache("performance", 30, calcul)
+
+
+def _empreinte() -> str:
+    """Empreinte du code Python du robot : s'il change, ce serveur n'est plus à jour (la page, elle, est relue à chaque F5)."""
+    racine = Path(__file__).resolve().parent.parent
+    fichiers = sorted(racine.rglob("*.py"))
+    return hashlib.sha1("".join(f"{f}:{f.stat().st_mtime_ns}" for f in fichiers if "tests" not in f.parts)
+                        .encode()).hexdigest()[:12]
+
+
+EMPREINTE = _empreinte()
+
+
+@app.get("/api/version")
+def version():
+    """La page compare : un serveur lancé avant une mise à jour du code le signale (bandeau « relance »)."""
+    return {"empreinte": EMPREINTE, "a_jour": cache("empreinte", 10, _empreinte) == EMPREINTE}
+
+
+@app.get("/api/filtre")
+def filtre_du_jour():
+    """Le dernier crible EXAONE : chaque ticker passé, son score et la raison de son rejet."""
+    return cache("filtre", 30, db.dernier_filtrage)
+
+
 @app.get("/api/progression")
 def suivi():
     etat = progression._lire()
@@ -260,18 +340,51 @@ def suivi():
     return etat
 
 
-@app.get("/api/console")
-def console(n: int = 200):
-    fichier = LOGS / f"{datetime.now(NY).date().isoformat()}.log"
-    if not fichier.exists():
-        fichiers = sorted(LOGS.glob("20*.log"))
-        if not fichiers:
-            return {"fichier": None, "lignes": []}
-        fichier = fichiers[-1]
-    lignes = fichier.read_text(encoding="utf-8", errors="replace").splitlines()
-    # on garde les lignes du robot, pas les traces d'erreur détaillées
-    lignes = [ligne for ligne in lignes if ligne[:2].isdigit()]
-    return {"fichier": fichier.name, "lignes": lignes[-n:]}
+def _lignes_robot(fichier: Path) -> list[dict]:
+    """Les lignes « HH:MM:SS NIVEAU message » d'un journal du robot, datées (le fichier porte la date de New York)."""
+    jour = datetime.fromisoformat(fichier.stem).replace(tzinfo=NY)
+    debut = jour.astimezone()  # minuit à New York, en heure de ce PC
+    sortie, prec = [], debut
+    for ligne in fichier.read_text(encoding="utf-8", errors="replace").splitlines():
+        heure, _, reste = ligne.partition(" ")
+        niveau, _, message = reste.partition(" ")
+        if len(heure) != 8 or not heure[:2].isdigit() or niveau not in ("INFO", "WARNING", "ERROR"):
+            continue  # traces d'erreur détaillées : elles restent dans le journal technique
+        h, m, sec = (int(x) for x in heure.split(":"))
+        quand = prec.replace(hour=h, minute=m, second=sec, microsecond=0)
+        if quand < prec - timedelta(seconds=1):
+            quand += timedelta(days=1)  # passage de minuit
+        prec = quand
+        if message.startswith("Tableau de bord :"):
+            continue  # fichier HTML régénéré : opération interne, sans intérêt dans le fil
+        sortie.append({"ts": int(quand.timestamp() * 1000), "source": "robot", "niveau": niveau.lower(), "txt": message})
+    return sortie
+
+
+@app.get("/api/actions")
+def actions(heures: int = 36):
+    """Toutes les actions du robot (réveils, passages, contrôles, ordres) et tous les mouvements du compte."""
+    limite = datetime.now(UTC) - timedelta(hours=heures)
+    evts = []
+    for f in sorted(LOGS.glob("20*.log"))[-3:]:
+        evts += _lignes_robot(f)
+    with db.connexion() as con:
+        lignes = con.execute("SELECT * FROM ordres WHERE cree >= ? ORDER BY cree", (limite.isoformat(),)).fetchall()
+    for o in lignes:
+        o = dict(o)
+        prix = " · ".join(x for x in (f"stop {o['stop_price']:,.2f}" if o["stop_price"] else "",
+                                      f"limite {o['limit_price']:,.2f}" if o["limit_price"] else "") if x)
+        cote = {"buy": "achat", "sell": "vente"}.get(o["cote"], o["cote"] or "")
+        jambe = " (jambe du bracket)" if o["parent_id"] else ""
+        evts.append({"ts": int(datetime.fromisoformat(o["cree"]).timestamp() * 1000), "source": "alpaca", "niveau": "ordre",
+                     "txt": f"ordre {o['type'] or ''} {cote} {o['qty'] or 0:g} {o['ticker']}{jambe}"
+                            + (f" · {prix}" if prix else "") + f" · statut {o['statut']}"})
+        if o["execute"] and o["prix_execution"]:
+            evts.append({"ts": int(datetime.fromisoformat(o["execute"]).timestamp() * 1000), "source": "alpaca",
+                         "niveau": "execution", "txt": f"exécuté : {cote} {o['qty_executee'] or 0:g} {o['ticker']} "
+                                                        f"à {o['prix_execution']:,.2f}"})
+    seuil = int(limite.timestamp() * 1000)
+    return {"evenements": sorted((e for e in evts if e["ts"] >= seuil), key=lambda e: e["ts"])}
 
 
 class Demande(BaseModel):
@@ -349,7 +462,17 @@ def _planificateur_installe() -> bool:
 
 
 def _arreter_passages_en_cours() -> int:
-    """Arrête un passage du robot en train de tourner (lancé par le Planificateur ou par le bouton)."""
+    """Arrête un passage du robot en train de tourner (lancé par le Planificateur ou par le bouton).
+
+    Jamais au milieu d'un ordre : tant qu'un ordre part ou qu'une protection est reposée (fichier ordre_en_cours.txt),
+    on attend, jusqu'à 90 s (achat crypto 30 s, annulation des stops 20 s, protection). Une analyse Claude, elle,
+    peut être interrompue à tout moment : aucun ordre n'est en jeu."""
+    from robot.execution import SECTION_CRITIQUE
+
+    for _ in range(90):
+        if not SECTION_CRITIQUE.exists():
+            break
+        time.sleep(1)
     script = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
               "Where-Object { $_.CommandLine -match 'robot.robot_du_jour' } | "
               "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }")
@@ -387,6 +510,39 @@ def robot_etat():
         print(f"Calcul du prochain passage impossible : {exc}")
     return {"actif": planif and not rr.arret_urgence, "arret_urgence": rr.arret_urgence,
             "planificateur": planif, "dry_run": rr.dry_run, "prochain_passage": prochain, "prochain_pour": pour}
+
+
+@app.get("/api/sante")
+def sante_robot():
+    """Points de contrôle du robot et du PC, le plus grave en premier."""
+    rr = config.charger()
+    planif = cache("planificateur", 60, _planificateur_installe)
+    points = cache(f"sante:{planif}:{rr.arret_urgence}", 60, lambda: sante.diagnostic(planif, rr.arret_urgence))
+    return {"niveau": points[0]["niveau"] if points else "ok", "points": points}
+
+
+def _veille_reveils() -> None:
+    """Toutes les 5 min : le robot est actif mais ne se réveille plus (tâche cassée, processus bloqué) → notification.
+    Une seule notification par incident ; PC éteint : c'est la surveillance externe (HEALTHCHECK_URL) qui prévient."""
+    signale = None
+    while True:
+        try:
+            rr = config.charger()
+            if cache("planificateur", 60, _planificateur_installe) and not rr.arret_urgence:
+                probleme = sante.etat_reveils()["probleme"]
+                if probleme and probleme.split(" depuis")[0] != signale:
+                    sante.notifier("Robot muet", f"Le robot est actif mais {probleme}. Vérifie la tâche « {TACHE} » "
+                                   "dans le Planificateur de tâches et resultats/logs/planificateur.log.", "high",
+                                   ("warning",))
+                    signale = probleme.split(" depuis")[0]
+                elif not probleme:
+                    signale = None
+        except Exception as exc:
+            print(f"Veille des réveils en échec : {exc}")
+        time.sleep(300)
+
+
+threading.Thread(target=_veille_reveils, daemon=True, name="veille-reveils").start()
 
 
 class Commande(BaseModel):
@@ -439,8 +595,41 @@ def accueil():
     return FileResponse(STATIC / "index.html")
 
 
+def _port_pris(port: int) -> bool:
+    with socket.socket() as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _liberer_port(port: int) -> None:
+    """Un ancien tableau de bord occupe encore le port : il est arrêté et remplacé par cette version.
+
+    Seul un processus « robot.web » est arrêté ; tout autre programme sur le port est laissé tranquille.
+    """
+    if not _port_pris(port):
+        return
+    if sys.platform != "win32":
+        raise SystemExit(f"Le port {port} est déjà pris : ferme l'autre tableau de bord, puis relance.")
+    script = (f"$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; "
+              "if ($c) { $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$($c.OwningProcess)\"; "
+              "\"$($p.ProcessId)|$($p.CommandLine)\" }")
+    sortie = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True,
+                            timeout=30, check=False).stdout.strip()
+    pid, _, ligne = sortie.partition("|")
+    if not pid.isdigit() or "robot.web" not in ligne:
+        raise SystemExit(f"Le port {port} est pris par un autre programme ({ligne or 'inconnu'}) : libère-le, puis relance.")
+    print(f"Un ancien tableau de bord tournait encore (processus {pid}) : il est remplacé par cette version.")
+    subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True, timeout=30, check=False)
+    for _ in range(20):
+        if not _port_pris(port):
+            return
+        time.sleep(0.5)
+    raise SystemExit(f"Le port {port} est toujours pris : ferme l'ancienne fenêtre du tableau de bord, puis relance.")
+
+
 def demarrer(port: int = 8080, ouvrir: bool = True) -> None:
     import uvicorn
+
+    _liberer_port(port)
 
     if ouvrir:
         import webbrowser

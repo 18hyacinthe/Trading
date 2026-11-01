@@ -20,11 +20,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from robot import config, db, journal, marche, progression
+from robot import config, correlation, db, filtre, journal, marche, progression, sante, sorties
 from robot.analyse import noter
 from robot.compte import client, lire_compte
-from robot.execution import Resultat, executer
-from robot.garde_fous import autorise, verifier
+from robot.execution import SECTION_CRITIQUE, Resultat, executer
+from robot.garde_fous import Controle, autorise, verifier
 from robot.risque import Proposition, est_crypto, proposer
 from tradingagents.dataflows.exaone_forecast import forecast
 
@@ -123,11 +123,26 @@ def prochain_passage(clock, maintenant_utc: datetime, fait_actions: bool, fait_c
             d = jour + timedelta(days=decalage)
             debut = datetime(d.year, d.month, d.day, 19, tzinfo=UTC)
             sans_bourse = d < jour_ny(clock.next_open)
-            deja = decalage == 0 and fait_crypto
+            # « déjà fait » vaut pour le jour de New York : après minuit UTC, il est encore la veille là-bas
+            deja = fait_crypto and jour_ny(debut) == jour_ny(maintenant_utc)
             if sans_bourse and not deja and debut + timedelta(hours=2) > maintenant_utc:
                 candidats.append((max(debut, maintenant_utc), "crypto"))
                 break
     return min(candidats, key=lambda c: c[0])
+
+
+def _controle_correlation(ticker: str, compte, r: config.Reglages) -> Controle:
+    """9e garde-fou : un achat trop corrélé à une position détenue (ou en attente) doublerait le même pari."""
+    portefeuille = set(compte.positions) | {t for t, v in compte.achats_en_attente.items() if v}
+    try:
+        res = correlation.plus_correle(ticker, portefeuille)
+    except Exception as exc:  # noqa: BLE001 (sans données, le contrôle ne bloque pas : les 8 autres restent)
+        return Controle("Corrélation avec le portefeuille", True, f"non calculée ({exc.__class__.__name__})")
+    if res is None:
+        return Controle("Corrélation avec le portefeuille", True,
+                        "aucune position à comparer" if not portefeuille - {ticker} else "historique insuffisant")
+    avec, c = res
+    return Controle("Corrélation avec le portefeuille", c <= r.correlation_max, f"{c:.2f} avec {avec} ≤ {r.correlation_max:g}")
 
 
 def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = None) -> None:
@@ -141,13 +156,18 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
     if fc.as_of != jour.isoformat():
         log.info("%s : dernière clôture Yahoo au %s, prix en direct Alpaca %s", ticker, fc.as_of, direct)
     niveaux = recaler(fc, direct)  # entrée au prix réel, pas à la clôture de la veille
+    log.info("%s · compte : capital %s $ · pouvoir d'achat %s $ · %d position(s) · prix %s (%s)", ticker,
+             f"{compte.capital:,.2f}", f"{compte.pouvoir_achat:,.2f}", len(compte.positions), f"{niveaux.last_price:,.2f}",
+             "direct Alpaca" if direct else "clôture Yahoo")
+    log.info("%s · EXAONE %d j : médiane %+.1f %% · 80 %% %s → %s · hausse %.0f %%", ticker, fc.horizon,
+             fc.expected_return * 100, f"{fc.q10:,.2f}", f"{fc.q90:,.2f}", fc.prob_up * 100)
     progression.ligne(f"px {niveaux.last_price:,.2f} · {ticker} · " + ("direct Alpaca" if direct else "clôture Yahoo"),
                       "px", agent=datetime.now().strftime("%H:%M:%S"))
     progression.ligne(f"médiane {fc.expected_return:+.1%} · 80 % {fc.q10:,.2f} → {fc.q90:,.2f} · "
                       f"hausse {fc.prob_up:.0%} à {fc.horizon} j", "agent", agent="EXAONE Forecast")
     progression.etape("Analyse par l'équipe d'agents")
     detenue = compte.positions[ticker].qty if ticker in compte.positions else 0.0
-    cout, rapport = 0.0, ""
+    cout, rapport, note = 0.0, "", None
 
     achat = journal.dernier_achat(ticker) if est_crypto(ticker) and detenue else None
     if achat and achat.get("objectif") and niveaux.last_price >= achat["objectif"]:
@@ -166,6 +186,18 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
 
     progression.etape("Ordre chiffré et garde-fous")
     controles = verifier(p, compte, r)
+    if p.action == "ACHAT":
+        controles.append(_controle_correlation(ticker, compte, r))
+    if note:
+        log.info("%s · agents : note %s · coût %s $", ticker, note, f"{cout:.2f}")
+    log.info("%s · ordre chiffré : %s", ticker, p.action if p.action == "RIEN" else
+             f"{p.action} {p.qty:g} @ {p.prix_ref:,.2f}" + (f" · stop {p.stop:,.2f}" if p.stop else "")
+             + (f" · objectif {p.objectif:,.2f}" if p.objectif else ""))
+    for raison in p.raisons:
+        log.info("%s · raison : %s", ticker, raison)
+    if p.action != "RIEN":
+        for c in controles:
+            log.info("%s · garde-fou %s %s : %s", ticker, "✓" if c.ok else "✗", c.nom, c.detail)
     if p.action != "RIEN":
         plafond = compte.capital * r.max_position_pct / 100
         taille = f" · taille {p.montant / plafond:.2f}x" if p.action == "ACHAT" and plafond else ""
@@ -197,6 +229,9 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
                 "bloqué": "ordre bloqué", "erreur": "erreur d'envoi", "rien": "aucun ordre"}.get(res.statut, res.statut)
     if res.statut == "envoyé":
         progression.ligne(f"ordre exécuté · {res.detail} · {latence} ms · paper", "ordre", agent="Alpaca")
+        sante.notifier(f"{p.action} {p.qty:g} {ticker}", f"Note {p.note} · prix {p.prix_ref:,.2f}"
+                       + (f" · stop {p.stop:,.2f}" if p.stop else "") + (f" · objectif {p.objectif:,.2f}" if p.objectif else ""),
+                       tags=("chart_with_upwards_trend" if p.action == "ACHAT" else "moneybag",))
     elif res.statut == "simulé":
         progression.ligne("simulation : ordre construit et validé, non envoyé (DRY_RUN)", "info", agent="Alpaca")
     elif res.statut in ("erreur", "bloqué"):
@@ -215,7 +250,40 @@ def traiter(ticker: str, jour, tc, r: config.Reglages, passage_id: int | None = 
     progression.fin_ticker(ticker, f"{p.note} → {p.action}{f' {p.qty:g}' if p.qty else ''} · {res.statut}")
 
 
+def _noter_reveil(horloge, maintenant: datetime, tickers: tuple[str, ...], jour: str) -> None:
+    """Chaque réveil du planificateur laisse une trace, même quand le robot n'a rien à faire."""
+    a_crypto = any(est_crypto(t) for t in tickers)
+    dans = groupes_a_traiter(horloge, maintenant)
+    if dans:
+        raison = "déjà fait aujourd'hui (" + ", ".join(sorted(dans)) + ")"
+    elif horloge.is_open:
+        minutes = (horloge.next_close - horloge.timestamp).total_seconds() / 60
+        raison = f"hors fenêtre · NYSE ouvert, clôture dans {minutes:.0f} min (fenêtre : 75 à 20 min avant)"
+    else:
+        raison = "hors fenêtre · NYSE fermé"
+    quand, quoi = prochain_passage(horloge, maintenant, _deja_fait("actions", jour), _deja_fait("crypto", jour), a_crypto)
+    log.info("Réveil du planificateur · rien à faire : %s · prochain passage %s (%s)",
+             raison, quand.astimezone().strftime("%d/%m %H:%M"), quoi)
+
+
 def main() -> None:
+    """Un réveil du planificateur : noté, signalé à la surveillance externe, erreurs notifiées."""
+    sante.debut_reveil()
+    compteur = sante.CompteurErreurs()
+    log.addHandler(compteur)
+    plantage = None
+    try:
+        _reveil()
+    except Exception as exc:
+        plantage = f"{exc.__class__.__name__}: {exc}"
+        log.exception("Réveil du robot en échec")
+        raise
+    finally:
+        log.removeHandler(compteur)
+        sante.fin_reveil([m for m in compteur.messages if not m.startswith("Réveil du robot en échec")], plantage)
+
+
+def _reveil() -> None:
     a = argparse.ArgumentParser()
     a.add_argument("--forcer", action="store_true", help="ignorer la fenêtre horaire et le passage déjà fait")
     a.add_argument("--tickers", help="liste à la place de TICKERS, ex. NVDA,BTC/USD")
@@ -234,9 +302,24 @@ def main() -> None:
     except PassageEnCours as exc:
         log.warning("%s : celui-ci s'arrête.", exc)
         return
+    # seul passage en cours (verrou pris) : un « ordre en cours » restant vient d'un processus tué, il est périmé
+    SECTION_CRITIQUE.unlink(missing_ok=True)
     tc = client(r)
     tickers = tuple(t.strip().upper() for t in args.tickers.split(",")) if args.tickers else r.tickers
     horloge = tc.get_clock()
+
+    # à chaque réveil, avant toute analyse : sorties à l'horizon et stops suiveurs (gratuit)
+    # les ordres Alpaca d'abord (gratuit) : stops et objectifs touchés notifiés, positions à jour pour la gestion
+    try:
+        db.synchroniser_ordres(tc, r.tickers)
+    except Exception:
+        log.exception("Synchronisation des ordres Alpaca en échec")
+    vendus: set[str] = set()
+    if not args.tickers:
+        try:
+            vendus = sorties.gerer(tc, r, horloge, maintenant)
+        except Exception:
+            log.exception("Gestion des positions en échec")
 
     if args.forcer:
         groupes = {"crypto"} | ({"actions"} if horloge.is_open else set())
@@ -245,8 +328,26 @@ def main() -> None:
             log.info("Bourse de New York fermée : %s ignoré(s), aucun ordre ne pourrait partir.", ", ".join(ignores))
     else:
         groupes = {g for g in groupes_a_traiter(horloge, maintenant) if not _deja_fait(g, jour.isoformat())}
-    a_faire = [t for t in tickers if ("crypto" if est_crypto(t) else "actions") in groupes]
-    if not args.forcer and a_faire:
+    crible = r.filtre and not args.tickers and bool(groupes)
+    if crible:
+        # filtre EXAONE : tout l'univers au crible (gratuit), Claude n'analyse que les positions et les meilleurs candidats
+        if not args.forcer:
+            for g in groupes:
+                _marquer(g, jour.isoformat())
+        detenues = set(lire_compte(tc, r).positions) - vendus
+        deja = set() if args.forcer else db.deja_analyses(jour.isoformat())
+        try:
+            a_faire, lignes = filtre.filtrer(tc, groupes, r, jour, detenues, deja)
+            db.enregistrer_filtrage(jour.isoformat(), lignes)
+        except Exception:
+            # le crible en échec (classement Alpaca, réseau) ne fait pas perdre la journée : positions et TICKERS
+            log.exception("Filtre EXAONE en échec : analyse des positions détenues et des TICKERS à la place")
+            membres = [t for t in [*sorted(detenues), *tickers] if ("crypto" if est_crypto(t) else "actions") in groupes]
+            a_faire = [t for t in dict.fromkeys(membres) if t not in deja]
+    else:
+        # une position vendue à l'horizon à l'instant n'est pas réanalysée (ni rachetée) dans le même réveil
+        a_faire = [t for t in tickers if ("crypto" if est_crypto(t) else "actions") in groupes and t not in vendus]
+    if not crible and not args.forcer and a_faire:
         # marqué dès le départ : un passage long ne doit pas être relancé 30 min plus tard,
         # et un groupe dont tout est déjà analysé ne doit pas être retenté à chaque déclenchement
         for g in groupes:
@@ -257,6 +358,8 @@ def main() -> None:
             log.info("Déjà analysé(s) aujourd'hui : %s", ", ".join(sorted(deja & set(a_faire))))
         a_faire = [t for t in a_faire if t not in deja]
     if not a_faire:
+        if not args.forcer and not crible:
+            _noter_reveil(horloge, maintenant, tickers, jour.isoformat())
         return
 
     log.info("Passage du %s · %s · DRY_RUN=%s · variante %s", jour, ", ".join(a_faire), r.dry_run, r.variante)
@@ -265,6 +368,11 @@ def main() -> None:
     progression.debut_passage(a_faire, r.dry_run)
     erreurs = 0
     for t in a_faire:
+        if config.charger().arret_urgence:
+            # bouton « Arrêter » : on finit proprement entre deux tickers, jamais au milieu d'un ordre
+            log.warning("Arrêt demandé : passage interrompu avant %s", t)
+            progression.fin_ticker(t, "non traité (robot arrêté)")
+            break
         try:
             traiter(t, jour, tc, r, passage_id)
         except Exception:

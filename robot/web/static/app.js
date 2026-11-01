@@ -28,16 +28,22 @@ function textePassage(r) {
   return `${maintenant ? "dans quelques minutes" : jourHeure(r.prochain_passage)} · ${r.prochain_pour || ""}`;
 }
 
-const etat = { ticker: null, tf: "15Min", reglages: null, robot: null, compte: null, bougies: [], prevision: null,
+const etat = { deplies: new Set(), ticker: null, tf: "15Min", reglages: null, robot: null, compte: null, bougies: [], prevision: null,
                journal: [], prixLignes: [], watch: {}, progression: {}, historique: null };
 
 // ---------------------------------------------------------------- préférences d'affichage (gardées dans ce navigateur)
 
-const PREFS_DEFAUT = { vue: "simple", disp: "droite", caches: [], ticker: null, tf: "15Min" };
+const PREFS_DEFAUT = { vue: "simple", disp: "droite", caches: [], replies: [], ticker: null, tf: "15Min" };
+const NOMS_PANNEAUX = { watch: "Watchlist", terminal: "Console du robot", cartes: "Prévision et décision", bas: "Positions, décisions, performance",
+                        act: "Activité du robot", pos: "Positions ouvertes", dec: "Décisions", perf: "Performance", hist: "Historique" };
+const ZONES_VUE = { complete: ["watch", "terminal", "cartes", "bas"], simple: ["act", "pos", "dec", "perf", "hist"] };
 function lirePrefs() {
   try { return { ...PREFS_DEFAUT, ...JSON.parse(localStorage.getItem("robot-prefs") || "{}") }; } catch { return { ...PREFS_DEFAUT }; }
 }
 const prefs = lirePrefs();
+// lien direct vers une vue : …/?vue=complete ou …/?vue=simple
+const vueDemandee = new URLSearchParams(location.search).get("vue");
+if (["simple", "complete"].includes(vueDemandee)) prefs.vue = vueDemandee;
 etat.tf = prefs.tf || "15Min";  // au rafraîchissement, on reprend le même graphique
 document.querySelectorAll("#tfs button").forEach((x) => x.classList.toggle("on", x.dataset.tf === etat.tf));
 function sauverPrefs() { try { localStorage.setItem("robot-prefs", JSON.stringify(prefs)); } catch { /* navigation privée */ } }
@@ -52,7 +58,20 @@ function appliquerPrefs() {
   // la console change de place : à droite du graphique, ou en bas
   (prefs.disp === "droite" ? $("col-droite") : $("emplacement-bas")).appendChild($("p-terminal"));
   document.querySelectorAll("[data-panneau]").forEach((c) => (c.checked = !prefs.caches.includes(c.dataset.panneau)));
-  document.querySelectorAll("[data-zone]").forEach((z) => (z.hidden = prefs.caches.includes(z.dataset.zone)));
+  document.querySelectorAll("[data-zone]").forEach((z) => {
+    z.hidden = prefs.caches.includes(z.dataset.zone);
+    z.classList.toggle("replie", prefs.replies.includes(z.dataset.zone));
+  });
+  document.querySelectorAll("[data-replier]").forEach((b) => {
+    const replie = prefs.replies.includes(b.dataset.replier);
+    b.textContent = replie ? "▸" : "▾"; b.title = replie ? "Déplier" : "Replier"; b.setAttribute("aria-expanded", !replie);
+  });
+  // panneaux fermés : une barre pour les rouvrir d'un clic
+  for (const [vue, zones] of Object.entries(ZONES_VUE)) {
+    const fermes = zones.filter((z) => prefs.caches.includes(z)), barre = $(`rouvrir-${vue}`);
+    barre.hidden = !fermes.length;
+    barre.innerHTML = `<span>Panneaux fermés</span>` + fermes.map((z) => `<button type="button" class="p-chip" data-rouvrir="${z}">＋ ${NOMS_PANNEAUX[z]}</button>`).join("");
+  }
   const col = $("col-droite");
   col.classList.toggle("vide", [...col.children].every((e) => e.hidden));
   volume.applyOptions({ visible: !prefs.caches.includes("volume") });
@@ -95,29 +114,40 @@ function marquerLive(ok) {
 
 // ---------------------------------------------------------------- graphique
 
+// palette du thème Art Déco (or, champagne, émeraude et rubis éclaircis pour la lisibilité)
+const C = { fond: "#12121F", texte: "#8B8E96", grille: "rgba(212,175,55,.06)", bord: "rgba(212,175,55,.22)",
+            hausse: "#2FA36B", baisse: "#C94A45", or: "#D4AF37", orVif: "#FFD700", champagne: "#F5E6CA",
+            volH: "rgba(47,163,107,.32)", volB: "rgba(201,74,69,.32)" };
 const optionsGraphe = {
-  layout: { background: { color: "#10161F" }, textColor: "#7C889D", fontFamily: "JetBrains Mono, Consolas, monospace" },
-  grid: { vertLines: { color: "#172030" }, horzLines: { color: "#172030" } },
-  rightPriceScale: { borderColor: "#1F2836" },
-  timeScale: { borderColor: "#1F2836", timeVisible: true, secondsVisible: false, rightOffset: 6 },
+  layout: { background: { color: C.fond }, textColor: C.texte, fontFamily: "DM Mono, Consolas, monospace" },
+  grid: { vertLines: { color: C.grille }, horzLines: { color: C.grille } },
+  rightPriceScale: { borderColor: C.bord },
+  timeScale: { borderColor: C.bord, timeVisible: true, secondsVisible: false, rightOffset: 6 },
   crosshair: { mode: 0 },
 };
 const graphe = LightweightCharts.createChart($("chart"), optionsGraphe);
-const bougies = graphe.addCandlestickSeries({ upColor: "#26A69A", downColor: "#EF5350", borderVisible: false, wickUpColor: "#26A69A", wickDownColor: "#EF5350" });
+const bougies = graphe.addCandlestickSeries({ upColor: C.hausse, downColor: C.baisse, borderVisible: false, wickUpColor: C.hausse, wickDownColor: C.baisse });
 const volume = graphe.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "", lastValueVisible: false, priceLineVisible: false });
 volume.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
 const ligneOpts = { lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
 // ruban d'EMA, du plus rapide au plus lent
-const RUBAN = [[9, "#26A69A"], [13, "#3fb6c2"], [21, "#4C8DFF"], [34, "#7b8cff"], [55, "#A78BFA"]];
+const RUBAN = [[9, "#F5E6CA"], [13, "#FFD700"], [21, "#D4AF37"], [34, "#C5A255"], [55, "#8a6f2a"]];
 const ruban = RUBAN.map(([, c]) => graphe.addLineSeries({ ...ligneOpts, color: c, lineWidth: 1.2 }));
-const coneOpts = { color: "#4C8DFF", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false };
+const coneOpts = { color: C.orVif, lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false };
 const coneHaut = graphe.addLineSeries({ ...coneOpts, title: "q90" });
 const coneMed = graphe.addLineSeries({ ...coneOpts, lineStyle: 0, lineWidth: 2, title: "médiane" });
 const coneBas = graphe.addLineSeries({ ...coneOpts, title: "q10" });
-new ResizeObserver(() => {
+function margeLegende() {
+  // les bougies commencent sous la légende du haut au lieu de passer dessous
+  const h = $("chart").clientHeight; if (!h) return;
+  graphe.priceScale("right").applyOptions({ scaleMargins: { top: Math.min(0.45, ($("c-legendes").offsetHeight + 14) / h), bottom: 0.1 } });
+}
+const suiviTaille = new ResizeObserver(() => {
   graphe.applyOptions({ width: $("chart").clientWidth, height: $("chart").clientHeight });
+  margeLegende();
   if (etat.cadrerEnAttente && $("chart").clientWidth) cadrer();
-}).observe($("chart"));
+});
+suiviTaille.observe($("chart")); suiviTaille.observe($("c-legendes"));
 
 function ema(data, n) {
   const k = 2 / (n + 1); let prec = null;
@@ -156,8 +186,13 @@ function cadrer() {
   etat.cadrerEnAttente = false;
   // le graphique doit connaître sa taille avant le cadrage (sinon il calcule un zoom arrière énorme)
   graphe.applyOptions({ width: $("chart").clientWidth, height: $("chart").clientHeight });
+  graphe.priceScale("right").applyOptions({ autoScale: true });  // une échelle des prix étirée à la main reprend son cadrage
   graphe.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + (etat.tf === "1D" ? 10 : 4) });
 }
+// le bouton « dernière bougie » s'allume dès que la dernière bougie sort de l'écran (molette, glisser)
+graphe.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+  $("b-present").classList.toggle("alerte", !!r && etat.bougies.length > 0 && r.to < etat.bougies.length - 1);
+});
 
 async function chargerBougies() {
   if (!etat.ticker || prefs.vue !== "complete") return;
@@ -166,7 +201,9 @@ async function chargerBougies() {
   if (ticker !== etat.ticker || tf !== etat.tf) return;  // l'utilisateur a changé de graphique entre-temps
   etat.bougies = brutes.map((b) => ({ ...b, time: loc(b.time) }));
   bougies.setData(etat.bougies);
-  volume.setData(etat.bougies.map((b) => ({ time: b.time, value: b.volume, color: b.close >= b.open ? "rgba(38,166,154,.35)" : "rgba(239,83,80,.35)" })));
+  // volume inconnu (dernières minutes, flux IEX partiel) : pas de barre plutôt qu'une barre fausse
+  volume.setData(etat.bougies.map((b) => (b.volume == null ? { time: b.time }
+    : { time: b.time, value: b.volume, color: b.close >= b.open ? C.volH : C.volB })));
   dessinerEma(); dessinerCone(); await dessinerMarqueurs();
 }
 function dessinerEma() {
@@ -205,7 +242,20 @@ graphe.subscribeCrosshairMove((param) => {
   const b = param && param.time ? etat.bougies.find((x) => x.time === param.time) : null;
   majLegendes(b || undefined);
 });
-function viderLignes() { etat.prixLignes.forEach((l) => bougies.removePriceLine(l)); etat.prixLignes = []; }
+function viderLignes() { etat.prixLignes.forEach((l) => bougies.removePriceLine(l)); etat.prixLignes = []; etat.niveaux = []; }
+// entrée, stop, objectif : s'ils sortent de l'écran, un repère au bord du graphique dit où ils sont
+function niveau(prix, nom, couleur) { if (prix != null) etat.niveaux.push({ prix, nom, couleur }); }
+function majHorsEcran() {
+  const h = $("chart").clientHeight, ref = etat.bougies.at(-1)?.close, haut = [], bas = [];
+  for (const n of etat.niveaux || []) {
+    const y = bougies.priceToCoordinate(n.prix);
+    if (y == null) continue;
+    const txt = `${n.nom} ${fmt(n.prix)}${ref ? ` (${pct(n.prix / ref - 1, 1)})` : ""}`;
+    if (y < 0) haut.push(`<span style="--c:${n.couleur}">▲ ${esc(txt)}</span>`);
+    else if (y > h) bas.push(`<span style="--c:${n.couleur}">▼ ${esc(txt)}</span>`);
+  }
+  poser($("c-hors-haut"), haut.join("")); poser($("c-hors-bas"), bas.join(""));
+}
 function ligne(prix, couleur, titre, style = 2, epaisseur = 1) {
   if (prix == null) return;
   etat.prixLignes.push(bougies.createPriceLine({ price: prix, color: couleur, lineWidth: epaisseur, lineStyle: style, axisLabelVisible: true, title: titre }));
@@ -229,14 +279,18 @@ function dessinerCone() {
   // position ouverte : entrée et gain latent, stop, objectif
   const pos = (etat.compte?.positions || []).find((x) => x.ticker === etat.ticker);
   if (pos) {
-    ligne(pos.prix_achat, "#4C8DFF", `Entrée · PnL ${pct(pos.gain_pct)}`, 0);
-    ligne(pos.stop, "#EF5350", "Stop"); ligne(pos.objectif, "#26A69A", "Objectif");
+    // position réelle : traits pleins ou tiretés, épais, en couleur
+    ligne(pos.prix_achat, C.orVif, `Entrée · PnL ${pct(pos.gain_pct)}`, 0, 2);
+    ligne(pos.stop, C.baisse, "Stop", 2, 2); ligne(pos.objectif, C.hausse, "Objectif", 2, 2);
+    niveau(pos.prix_achat, "Entrée", C.orVif); niveau(pos.stop, "Stop", C.baisse); niveau(pos.objectif, "Objectif", C.hausse);
   } else {
-    // pas de position : les niveaux de la dernière décision d'achat du robot (simulée ou bloquée)
-    const e = etat.journal.find((x) => x.ticker === etat.ticker);
+    // pas de position : les niveaux de la dernière décision d'achat non envoyée, en gris pointillé fin
+    const e = etat.journal.find((x) => x.ticker === etat.ticker && estAnalyse(x));
     if (e && e.action === "ACHAT" && e.statut !== "envoyé") {
-      ligne(e.prix_ref, "#4C8DFF", `Entrée (${e.statut})`, 1);
-      ligne(e.stop, "#EF5350", `Stop (${e.statut})`, 1); ligne(e.objectif, "#26A69A", `Objectif (${e.statut})`, 1);
+      const s = e.statut === "simulé" ? "Simulé" : e.statut === "bloqué" ? "Bloqué" : esc(e.statut);
+      ligne(e.prix_ref, C.texte, `${s} · entrée`, 1); ligne(e.stop, C.texte, `${s} · stop`, 1);
+      ligne(e.objectif, C.texte, `${s} · objectif`, 1);
+      niveau(e.stop, `${s} · stop`, C.texte); niveau(e.objectif, `${s} · objectif`, C.texte);
     }
   }
   if (p && d.length && $("t-exaone").checked) {
@@ -249,13 +303,15 @@ function dessinerCone() {
       // en intraday, un niveau à 5 jours trop loin écraserait les bougies : il reste dans la légende
       const vue = d.slice(-120), haut = Math.max(...vue.map((b) => b.high)), bas = Math.min(...vue.map((b) => b.low));
       const marge = (haut - bas) * 0.6, proche = (x) => x >= bas - marge && x <= haut + marge;
-      if (proche(p.q90)) ligne(p.q90, "#4C8DFF", `EXAONE q90 ${p.horizon}j`);
-      if (proche(p.mediane)) ligne(p.mediane, "#4C8DFF", "EXAONE médiane", 0);
-      if (proche(p.q10)) ligne(p.q10, "#4C8DFF", `EXAONE q10 ${p.horizon}j`);
+      if (proche(p.q90)) ligne(p.q90, C.or, `EXAONE q90 ${p.horizon}j`);
+      if (proche(p.mediane)) ligne(p.mediane, C.orVif, "EXAONE médiane", 0);
+      if (proche(p.q10)) ligne(p.q10, C.or, `EXAONE q10 ${p.horizon}j`);
     }
   }
   majLegendes();
 }
+// un stop relevé par le stop suiveur n'est pas une décision des agents : ni marqueur, ni « dernière décision »
+const estAnalyse = (x) => x.action !== "AJUSTEMENT";
 const NOTE_COURTE = { Buy: "Long", Overweight: "Long", Hold: "Garder", Underweight: "Allég.", Sell: "Vente" };
 async function dessinerMarqueurs() {
   if (!etat.bougies.length) return;
@@ -266,24 +322,34 @@ async function dessinerMarqueurs() {
     for (const o of ordres) {
       const t = barreAvant(loc(o.time)); if (t == null) continue;
       const achat = o.cote === "buy";
-      m.push({ time: t, position: achat ? "belowBar" : "aboveBar", color: achat ? "#26A69A" : "#EF5350",
+      m.push({ time: t, position: achat ? "belowBar" : "aboveBar", color: achat ? C.hausse : C.baisse,
                shape: achat ? "arrowUp" : "arrowDown", text: `${achat ? "Long" : "Vente"} ${qte(o.qty)} @ ${fmt(o.prix)}` });
     }
   } catch { /* le graphique reste utilisable sans les ordres */ }
-  for (const e of etat.journal.filter((x) => x.ticker === etat.ticker)) {
+  for (const e of etat.journal.filter((x) => x.ticker === etat.ticker && estAnalyse(x))) {
     const t = barreAvant(loc(Math.floor(new Date(e.horodatage).getTime() / 1000))); if (t == null) continue;
     const suffixe = e.statut === "envoyé" ? "" : ` (${e.statut})`;
-    if (e.action === "ACHAT") m.push({ time: t, position: "belowBar", color: "#26A69A", shape: "arrowUp", text: `Long${suffixe}` });
-    else if (e.action === "VENTE") m.push({ time: t, position: "aboveBar", color: "#EF5350", shape: "arrowDown", text: `Vente${suffixe}` });
-    else m.push({ time: t, position: "aboveBar", color: "#7C889D", shape: "circle", text: NOTE_COURTE[e.note] || "?" });
+    if (e.action === "ACHAT") m.push({ time: t, position: "belowBar", color: C.hausse, shape: "arrowUp", text: `Long${suffixe}` });
+    else if (e.action === "VENTE") m.push({ time: t, position: "aboveBar", color: C.baisse, shape: "arrowDown", text: `Vente${suffixe}` });
+    else m.push({ time: t, position: "aboveBar", color: C.or, shape: "circle", text: NOTE_COURTE[e.note] || (/erreur/i.test(e.note || "") ? "Erreur" : "?") });
   }
   m.sort((a, b) => a.time - b.time);
-  bougies.setMarkers(m);
+  // plusieurs passages sur la même bougie : un seul marqueur ; décisions rapprochées : seule la plus récente garde son texte
+  const vus = new Set(), rang = new Map(etat.bougies.map((b, i) => [b.time, i]));
+  const uniques = m.filter((x) => { const k = `${x.time}|${x.shape}|${x.text}`; if (vus.has(k)) return false; vus.add(k); return true; });
+  let apres = null;
+  for (let i = uniques.length - 1; i >= 0; i--) {
+    const x = uniques[i]; if (x.shape !== "circle") continue;
+    if (apres && rang.get(apres.time) - rang.get(x.time) < 8) x.text = "";
+    apres = x;
+  }
+  bougies.setMarkers(uniques);
 }
 const DUREE_TF = { "1Min": 60, "5Min": 300, "15Min": 900, "1H": 3600 };
 function majDerniereBougie(prix) {
   // chaque cours reçu met à jour la bougie en cours, ou ouvre la suivante quand sa période commence
   const d = etat.bougies; if (!d.length || prix == null) return;
+  if (!marcheOuvert(etat.ticker)) return;  // bourse fermée : la dernière bougie est celle de la séance, on n'y touche plus
   let b = d[d.length - 1];
   const duree = DUREE_TF[etat.tf];
   if (duree && marcheOuvert(etat.ticker)) {
@@ -314,9 +380,13 @@ function majRobotUI() {
   else if (r.actif) $("r-detail").textContent = `Prochain passage ${textePassage(r)}`;
   else $("r-detail").textContent = r.planificateur ? "Aucune analyse ni aucun ordre" : "Lancement automatique non installé";
   bouton.textContent = r.actif ? "Arrêter" : "Démarrer"; bouton.disabled = false;
+  const bandeau = $("bandeau-mode");
+  // le bandeau dit le mode des ordres ; marche/arrêt est dans le bloc du robot, à gauche
+  if (r.dry_run) { bandeau.textContent = "Mode simulation — ordres construits et validés, jamais envoyés · compte test Alpaca"; bandeau.className = "bandeau-mode"; }
+  else { bandeau.textContent = "Ordres actifs — envoyés au compte test Alpaca · argent fictif"; bandeau.className = "bandeau-mode actif"; }
   const mode = $("mode");
-  if (r.dry_run) { mode.textContent = "SIMULATION"; mode.className = "pill bouton-pill warn"; mode.title = "Aucun ordre n'est envoyé. Cliquer pour passer en ordres actifs."; }
-  else { mode.textContent = "ORDRES ACTIFS · PAPER"; mode.className = "pill bouton-pill ok"; mode.title = "Les ordres partent sur le compte test. Cliquer pour revenir en simulation."; }
+  if (r.dry_run) { mode.textContent = "Simulation · passer en ordres actifs"; mode.className = "btn plein"; mode.title = "Aucun ordre n'est envoyé aujourd'hui."; }
+  else { mode.textContent = "Ordres actifs · revenir en simulation"; mode.className = "btn plein"; mode.title = "Les ordres partent sur le compte test Alpaca."; }
 }
 async function majRobot() { etat.robot = await get("/api/robot"); majRobotUI(); }
 
@@ -364,7 +434,8 @@ async function majCompte() {
   $("k-cash").textContent = usd(c.cash, 0);
   $("s-solde").textContent = usd(c.capital);
   $("s-total").innerHTML = `<span class="${cls(profit)}">${usdSigne(profit)} (${pct(c.total_pct)})</span>`;
-  $("s-jour").innerHTML = `<span class="${cls(c.jour_pct)}">${usdSigne(c.capital - c.veille)} (${pct(c.jour_pct)})</span>`;
+  const duJour = c.veille ? c.capital - c.veille : 0;  // compte neuf : Alpaca n'a pas encore de solde de la veille
+  $("s-jour").innerHTML = `<span class="${cls(duJour)}">${usdSigne(duJour)} (${pct(c.jour_pct)})</span>`;
 
   $("positions").innerHTML = c.positions.length ? c.positions.map((p) => `
     <tr class="clic" data-t="${esc(p.ticker)}"><td><b>${esc(p.ticker)}</b></td><td>${qte(p.qty)}</td>
@@ -382,21 +453,45 @@ async function majCompte() {
 async function majReglages() {
   const r = await get("/api/reglages"); etat.reglages = r;
   $("k-cout").textContent = usd(r.cout_mois);
-  $("s-cout").textContent = `API ce mois : ${usd(r.cout_mois)}`;
   $("reglages").innerHTML = [
     ["Tickers", r.tickers.join(", ")], ["Variante", r.variante], ["Modèles", r.modeles.join(" + ").replaceAll("claude-", "")],
     ["Max par ligne", `${r.max_position_pct} % du capital`], ["Positions max", r.max_positions],
     ["Perte du jour max", `${r.max_perte_jour_pct} %`], ["Risque par trade", `${r.risque_par_trade_pct} %`],
     ["Coût API total", usd(r.cout_total)],
+    ["Filtre EXAONE", !r.filtre ? "–" : r.filtre.actif ? `actif · ${r.filtre.univers_actions} actions les plus échangées + cryptos USD · ${r.filtre.candidats_max} candidat(s) max par passage` : "inactif (FILTRE=false) : seuls les tickers ci-dessus sont analysés"],
+    ["Gestion des positions", !r.gestion ? "–" : [r.gestion.sortie_horizon ? `sortie à l'horizon (${r.gestion.horizon} j)` : "", r.gestion.stop_suiveur ? "stop suiveur dès 1 R" : "", `corrélation max ${fmt(r.gestion.correlation_max, 2)}`].filter(Boolean).join(" · ")],
+    ["Seuils du filtre", !r.filtre ? "–" : `hausse ≥ ${fmt(r.filtre.prob_hausse_min * 100, 0)} % · gain/risque ≥ ${fmt(r.filtre.ratio_gain_risque_min, 1)} · prix ≥ ${fmt(r.filtre.prix_min, 0)} $ · volume ≥ ${fmt(r.filtre.volume_min_usd / 1e6, 0)} M$`],
   ].map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
   if (prefs.vue === "complete" && !etat.ticker && r.tickers.length) choisir(tickerDeDepart());
 }
 
-async function majHorloge() {
-  const h = await get("/api/horloge"); etat.horloge = h; const m = $("marche");
-  const dans = (iso) => { const s = Math.max(0, (new Date(iso) - Date.now()) / 1000); const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60); return hh >= 24 ? `${Math.floor(hh / 24)} j ${hh % 24} h` : `${hh} h ${String(mm).padStart(2, "0")}`; };
-  if (h.ouvert) { m.textContent = `NYSE ouvert · clôture dans ${dans(h.prochaine_cloture)}`; m.className = "pill ok"; }
-  else { m.textContent = `NYSE fermé · ouvre dans ${dans(h.prochaine_ouverture)}`; m.className = "pill"; }
+async function majSante() {
+  const s = await get("/api/sante");
+  const aRegler = s.points.filter((p) => p.niveau !== "ok").length;
+  const b = $("sante");
+  b.className = "pill " + ({ ok: "ok", alerte: "warn", erreur: "ko" }[s.niveau] || "warn");
+  b.textContent = s.niveau === "ok" ? "Santé OK" : `Santé · ${aRegler} à régler`;
+  poser($("pop-sante"), '<div class="pop-titre">Santé du robot et du PC</div>' + s.points.map((p) =>
+    `<div class="sante-l ${p.niveau}"><b>${esc(p.nom)}</b><span>${esc(p.detail)}</span></div>`).join(""));
+}
+async function majHorloge() { etat.horloge = await get("/api/horloge"); majChrono(); }
+function aRebours(iso) {
+  // « 1 j 14:32:05 » ou « 14:32:05 », à la seconde
+  const s = Math.max(0, Math.floor((new Date(iso) - Date.now()) / 1000));
+  const j = Math.floor(s / 86400), hms = [Math.floor((s % 86400) / 3600), Math.floor((s % 3600) / 60), s % 60].map((x) => String(x).padStart(2, "0")).join(":");
+  return j ? `${j} j ${hms}` : hms;
+}
+function majChrono() {
+  // chronomètres en direct : bourse de New York et prochain passage du robot
+  const h = etat.horloge, m = $("marche");
+  if (h) {
+    const cible = h.ouvert ? h.prochaine_cloture : h.prochaine_ouverture;
+    m.innerHTML = `NYSE ${h.ouvert ? "ouvert · clôture" : "fermé · ouvre"} dans <b>${aRebours(cible)}</b>`;
+    m.className = h.ouvert ? "pill ok chrono" : "pill chrono";
+    m.title = `${h.ouvert ? "Clôture" : "Ouverture"} : ${new Date(cible).toLocaleString("fr-FR", { weekday: "long", hour: "2-digit", minute: "2-digit" })} (heure de ce PC)`;
+    if (new Date(cible) < Date.now() && Date.now() - (majChrono.relance || 0) > 15000) { majChrono.relance = Date.now(); majHorloge().catch(() => {}); }
+  }
+  document.querySelectorAll("[data-chrono]").forEach((e) => { e.textContent = e.dataset.chrono ? `dans ${aRebours(e.dataset.chrono)}` : "–"; });
 }
 
 // ---------------------------------------------------------------- watchlist
@@ -424,6 +519,7 @@ async function majWatchlist() {
     const dec = l.prix != null && l.prix < 10 ? 4 : 2;
     px.textContent = l.prix == null ? "–" : fmt(l.prix, dec);
     vr.textContent = pct(l.var); vr.className = `vr ${cls(l.var)}`;
+    px.title = l.hors_seance ? `Clôture ; hors séance ${fmt(l.hors_seance.prix, dec)} (${pct(l.hors_seance.var)})` : "";
     if (avant != null && l.prix != null && l.prix !== avant) {
       px.classList.remove("flash-up", "flash-down"); void px.offsetWidth; px.classList.add(l.prix > avant ? "flash-up" : "flash-down");
     }
@@ -432,14 +528,16 @@ async function majWatchlist() {
     if (l.ticker === etat.ticker) {
       $("c-prix").textContent = l.prix == null ? "–" : fmt(l.prix, dec);
       $("c-var").textContent = pct(l.var); $("c-var").className = `var ${cls(l.var)}`;
+      const h = l.hors_seance, ch = $("c-hors");
+      ch.hidden = !h;
+      if (h) { ch.innerHTML = `hors séance <b>${fmt(h.prix, dec)}</b> <span class="${cls(h.var)}">${pct(h.var)}</span>`; ch.title = "Dernier échange en dehors de la séance (avant ouverture, après clôture ou nuit), toutes bourses (SIP différé de 15 min). Le prix affiché est la clôture."; }
       $("c-bid").textContent = l.achat == null ? "–" : fmt(l.achat, dec);
       $("c-ask").textContent = l.vente == null ? "–" : fmt(l.vente, dec);
-      $("c-source").textContent = `${({ "1Min": "1", "5Min": "5", "15Min": "15", "1H": "60", "1D": "1J" })[etat.tf]} · ALPACA${l.crypto ? "" : " IEX"}`;
+      $("c-source").textContent = `${({ "1Min": "1", "5Min": "5", "15Min": "15", "1H": "60", "1D": "1J" })[etat.tf]} · ALPACA${l.crypto ? "" : " SIP"}`;
       majDerniereBougie(l.prix);
       majLegendes();
     }
   }
-  $("w-maj").textContent = new Date().toLocaleTimeString("fr-FR");
   etat.dernierCours = Date.now(); majBadgeLive();
 }
 
@@ -456,7 +554,8 @@ async function chargerPrevision() {
     const r = (v) => pct(v / p.prix - 1, 1);
     c.innerHTML = `
       <div class="ligne-kv"><span>Hausse à ${p.horizon} jours</span><b class="${p.prob_hausse >= .55 ? "up" : p.prob_hausse < .45 ? "down" : ""}">${fmt(p.prob_hausse * 100, 0)} %</b></div>
-      <div class="jauge"><b style="left:${(p.prob_hausse * 100).toFixed(1)}%"></b></div>
+      <div class="proba"><div class="p-hausse" style="width:${(p.prob_hausse * 100).toFixed(1)}%">${fmt(p.prob_hausse * 100, 0)} %</div><div class="p-baisse" style="width:${(100 - p.prob_hausse * 100).toFixed(1)}%">${fmt(100 - p.prob_hausse * 100, 0)} %</div></div>
+      <div class="proba-legende"><span>Hausse</span><span>Baisse</span></div>
       <div class="ligne-kv"><span>Médiane prévue</span><span>${fmt(p.mediane)} (${r(p.mediane)})</span></div>
       <div class="ligne-kv"><span>Fourchette 80 %</span><span>${fmt(p.q10)} → ${fmt(p.q90)}</span></div>
       <div class="ligne-kv"><span>Extrêmes 90 %</span><span>${fmt(p.q05)} → ${fmt(p.q95)}</span></div>
@@ -466,12 +565,13 @@ async function chargerPrevision() {
 }
 
 function afficherDecision() {
-  const e = etat.journal.find((x) => x.ticker === etat.ticker);
+  const e = etat.journal.find((x) => x.ticker === etat.ticker && estAnalyse(x));
   const c = $("carte-decision").querySelector(".contenu");
   if (!etat.ticker) return;
   if (!e) { c.innerHTML = `<span class="muted">Pas encore de décision pour ${esc(etat.ticker)}.</span>`; return; }
   c.innerHTML = `
-    <div class="ligne-kv"><span>Note de l'équipe</span><b>${esc(e.note)}</b></div>
+    <div class="decision-surtitre">Décision des agents · ${esc(e.ticker)}</div>
+    <div class="decision-mot ${["Buy", "Overweight"].includes(e.note) ? "haussier" : ["Sell", "Underweight"].includes(e.note) ? "baissier" : "neutre"}">${esc(e.note)}</div>
     <div class="ligne-kv"><span>Action</span><span>${esc(e.action)}${e.qty ? " " + qte(e.qty) : ""} <span class="badge ${esc(e.statut)}">${esc(e.statut)}</span></span></div>
     ${e.stop ? `<div class="ligne-kv"><span>Stop / objectif</span><span>${fmt(e.stop)} / ${e.objectif ? fmt(e.objectif) : "–"}</span></div>` : ""}
     <div class="ligne-kv"><span>Le</span><span>${quand(e.horodatage)}</span></div>
@@ -496,7 +596,8 @@ async function majJournal() {
     const ctrl = (e.controles || []).map((c) => `${c.ok ? "✓" : "✗"} ${esc(c.nom)}`).join(" · ");
     tr.insertAdjacentHTML("afterend", `<tr class="detail-l"><td colspan="8" class="detail">${(e.raisons || []).map(esc).join("<br>")}${ctrl ? `<br><br>Garde-fous : ${ctrl}` : ""}${e.detail ? `<br>${esc(e.detail)}` : ""}</td></tr>`);
   }));
-  const verbe = (e) => e.action === "ACHAT" ? `achat de ${qte(e.qty)}` : e.action === "VENTE" ? `vente de ${qte(e.qty)}` : "aucun ordre";
+  const verbe = (e) => e.action === "ACHAT" ? `achat de ${qte(e.qty)}` : e.action === "VENTE" ? `vente de ${qte(e.qty)}`
+    : e.action === "AJUSTEMENT" ? `stop relevé à ${fmt(e.stop)}` : "aucun ordre";
   $("s-decisions").innerHTML = etat.journal.length ? etat.journal.slice(0, 8).map((e) => `
     <div class="s-item"><div class="g"><b>${esc(e.ticker)} · ${esc(e.note)}</b><small>${quand(e.horodatage)} · ${verbe(e)}</small></div>
     <div class="d"><span class="badge ${esc(e.statut)}">${esc(e.statut)}</span></div></div>`).join("")
@@ -513,6 +614,16 @@ const ANALYSTES = new Set(["Analyste technique", "Analyste news", "Analyste fond
 const SEP = "- ".repeat(80);
 const milliers = (n) => (n >= 1000 ? `${fmt(n / 1000, 1)}k` : String(n || 0));
 
+// nombres écrits à l'anglaise par les agents ou le journal (2,262.41 · -1.3%) → format français (2 262,41 · -1,3 %)
+function frNombres(t) {
+  return String(t ?? "")
+    .replace(/(?<![\w.,])(\d{1,3}(?:,\d{3})+|\d+)\.(\d+)(?![\w.]|,\d)/g, (m, ent, dec) => `${ent.replace(/,/g, " ")},${dec}`)
+    .replace(/(?<![\w.,])\d{1,3}(?:,\d{3})+(?![\d.]|,\d)/g, (m) => m.replace(/,/g, " "))
+    .replace(/(\d)%/g, "$1 %");
+}
+const TICKER = /^[A-Z0-9]{1,6}(?:\/[A-Z]{3,4})?$/;
+const lienTicker = (t) => (TICKER.test(t) ? `<a class="f-lien" data-t="${esc(t)}" title="Afficher ${esc(t)} sur le graphique">${esc(t)}</a>` : esc(t));
+
 function ligneFlux(l, dernier, enCours) {
   // une ligne réelle du passage : outil de données, conclusion d'agent, débat, décision, ordre
   const t = `<span class="f-t">${esc(l.t)}</span>`;
@@ -520,37 +631,28 @@ function ligneFlux(l, dernier, enCours) {
   const duree = l.duree != null ? `<span class="f-duree">${l.duree < 10 ? fmt(l.duree, 2) : fmt(l.duree, 0)} s</span>` : "";
   const tape = dernier && enCours ? " tape" : "";
   if (l.genre === "ticker") {
-    return `<div class="f-sep">${SEP}</div><div class="fl f-ticker${tape}">${t}<span class="f-cmd"><span class="p">$</span> tradingagents analyse <b>${esc(l.txt)}</b> <span class="muted">--horizon 5j --profondeur complète</span></span></div>`;
+    return `<div class="f-sep">${SEP}</div><div class="fl f-ticker${tape}">${t}<span class="f-cmd"><span class="p">$</span> tradingagents analyse <b>${lienTicker(l.txt)}</b> <span class="muted">--horizon 5j --profondeur complète</span></span></div>`;
   }
   if (l.genre === "px") {
-    return `<div class="fl g-px">${t}<span class="f-i"></span><span class="f-agent">px</span><span class="f-txt${tape}">${esc(l.txt.replace(/^px /, ""))}</span></div>`;
+    return `<div class="fl g-px">${t}<span class="f-i"></span><span class="f-agent">px</span><span class="f-txt${tape}">${esc(frNombres(l.txt.replace(/^px /, "")))}</span></div>`;
   }
   const icones = { outil: ["✓", "up"], decision: ["◆", "amber"], ordre: ["→", "bleu"], ok: ["✓", "up"], err: ["✗", "down"], debat: ["⇄", "violet"] };
   const [ico, couleur] = icones[l.genre] || ["", "muted"];
   const famille = ANALYSTES.has(l.agent) ? " ag-analyste" : l.agent === "Chercheur haussier" ? " ag-haussier" : l.agent === "Chercheur baissier" ? " ag-baissier" : "";
-  const titre = l.detail && l.detail !== l.txt ? ` title="${esc(l.detail)}"` : "";
+  // texte coupé : un clic sur la ligne l'ouvre en entier (et la referme)
+  const cle = `${l.t}|${l.agent}|${(l.txt || "").slice(0, 24)}`;
+  const coupe = l.detail && l.detail !== l.txt, ouvert = coupe && etat.deplies.has(cle);
+  const contenu = esc(frNombres(ouvert ? l.detail : l.txt));
   const texte = l.genre === "outil"
-    ? `<span class="f-txt f-ligne-outil${tape}"><span>${esc(l.txt)}${l.fois > 1 ? ` <span class="muted">×${l.fois}</span>` : ""}</span><span class="f-pts"></span>${duree}</span>`
-    : `<span class="f-txt${tape}"${titre}>${esc(l.txt)}${duree && l.genre !== "decision" ? " " + duree : ""}</span>`;
-  return `<div class="fl g-${esc(l.genre)}${famille}">${t}<span class="f-i ${couleur}">${ico}</span>${agent}${texte}</div>`;
-}
-
-function regrouper(flux) {
-  // un même outil appelé plusieurs fois par le même agent (FRED, indicateurs…) : une seule ligne « ×N »
-  const sortie = [], vus = new Map();
-  for (const l of flux) {
-    if (l.genre === "ticker") vus.clear();
-    if (l.genre !== "outil") { sortie.push(l); continue; }
-    const cle = `${l.agent}|${l.txt}`, deja = vus.get(cle);
-    if (deja) { deja.fois += 1; deja.duree = Math.max(deja.duree || 0, l.duree || 0); continue; }
-    const copie = { ...l, fois: 1 }; vus.set(cle, copie); sortie.push(copie);
-  }
-  return sortie;
+    ? `<span class="f-txt f-ligne-outil${tape}"><span>${contenu}${l.fois > 1 ? ` <span class="muted">×${l.fois}</span>` : ""}</span><span class="f-pts"></span>${duree}</span>`
+    : `<span class="f-txt${tape}${ouvert ? " ouvert" : ""}">${contenu}${duree && l.genre !== "decision" ? " " + duree : ""}${coupe ? ` <span class="f-plus">${ouvert ? "▴ réduire" : "▾ lire tout"}</span>` : ""}</span>`;
+  return `<div class="fl g-${esc(l.genre)}${famille}${coupe ? " depliable" : ""}"${coupe ? ` data-cle="${esc(cle)}"` : ""}>${t}<span class="f-i ${couleur}">${ico}</span>${agent}${texte}</div>`;
 }
 
 function ligneEquipe(p, enCours) {
   // « équipe d'analystes [████░░] 2/4 ⟳ en parallèle », puis « 4/4 ✓ 4 rapports · 62 s »
-  const faits = (p.equipe || []).length, total = 4;
+  const faits = (p.equipe || []).length;
+  const total = (p.agents || []).filter((a) => BARRES[0][1].includes(a.nom)).length || 4;  // 3 pour la crypto
   const fini = faits >= total;
   const debut = p.graphe?.debut ? new Date(p.graphe.debut) : null;
   const dernierAnalyste = (p.flux || []).filter((l) => ANALYSTES.has(l.agent) && l.genre !== "outil").at(-1);
@@ -571,112 +673,180 @@ function poser(el, html) {
   el.innerHTML = html; el._html = html; return true;
 }
 
-function rendreActiviteSimple(p, enCours) {
-  // vue simple : l'activité du robot en direct, en version courte
-  const rb = etat.robot, flux = regrouper(p.flux || []);
-  $("s-act-etat").textContent = enCours ? `● analyse en cours${p.courant ? " · " + p.courant : ""}` : p.fin ? `dernier passage ${quand(p.fin)}` : "";
-  let html = enCours
-    ? `<div class="amber">⟳ ${esc(p.courant || "")} · ${esc(p.etape || "analyse en cours")}</div>`
-    : rb ? (rb.actif ? `<div><span class="up">●</span> robot actif · prochain passage ${esc(textePassage(rb))}</div>`
-                     : `<div class="down">● robot arrêté · clique sur « Démarrer »</div>`) : "";
-  const dernieres = flux.slice(-8);
-  html += dernieres.length ? `<div class="s-flux">${dernieres.map((l, i) => ligneFlux(l, i === dernieres.length - 1, enCours)).join("")}</div>`
-    : p.dernier ? `<div class="muted">dernier passage : ${esc(quand(p.dernier.debut))} · ${(p.dernier.decisions || []).map((x) => `${esc(x.ticker)} ${esc(x.note)} → ${esc(x.action)}`).join(" · ")}</div>` : "";
-  if (enCours) {
-    const agents = p.agents || [];
-    html += BARRES.map(([nom, noms]) => {
-      const v = pourcent(agents, noms), actif = agents.some((a) => noms.includes(a.nom) && a.statut === "en_cours");
-      return `<div class="p-barre${actif ? " actif" : ""}"><span>${actif ? "▶" : v === 100 ? "✓" : "·"} ${nom}</span><div class="barre"><i style="--v:${v}%"></i></div><span>${v} %</span></div>`;
-    }).join("");
+function datationFlux(p) {
+  // les lignes du passage portent « HH:MM:SS » : la date vient du début du passage (passage de minuit compris)
+  let prec = (p.debut ? new Date(p.debut) : new Date()).getTime() - 1000;
+  return (l) => {
+    const [h, m, s] = String(l.t || "").split(":").map(Number);
+    if (Number.isNaN(h)) return prec;
+    const d = new Date(prec); d.setHours(h, m || 0, s || 0, 0);
+    let ts = d.getTime(); if (ts < prec - 1000) ts += 86400000;
+    prec = ts; return ts;
+  };
+}
+
+function ligneAction(e) {
+  // une action du robot (journal) ou un mouvement du compte (Alpaca), avec son heure exacte
+  const t = `<span class="f-t">${new Date(e.ts).toLocaleTimeString("fr-FR")}</span>`;
+  let txt = e.txt, agent = "robot", ico = "·", coul = "muted", genre = "info";
+  const m = /^([A-Z0-9]{1,6}(?:\/[A-Z]{3,4})?) · (.*)$/.exec(txt);
+  if (m) { agent = m[1]; txt = m[2]; }  // « NVDA · garde-fou ✓ … » : le ticker passe dans la colonne de l'agent
+  if (e.source === "alpaca") { agent = "Alpaca"; genre = "ordre"; [ico, coul] = e.niveau === "execution" ? ["✓", "up"] : ["→", "bleu"]; }
+  else if (e.niveau === "error") [ico, coul, genre] = ["✗", "down", "err"];
+  else if (e.niveau === "warning") [ico, coul] = ["!", "amber"];
+  else if (txt.startsWith("Réveil")) {
+    agent = "planificateur"; ico = "◷";
+    txt = txt.replace(/^Réveil du planificateur · /, "") + (e.fois > 1 ? ` · ×${e.fois} depuis ${new Date(e.depuis).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}` : "");
   }
-  poser($("s-activite"), html);
+  else if (txt.startsWith("Passage du")) [ico, coul, genre] = ["▶", "amber", "decision"];
+  else if (/^note .* → /.test(txt)) [ico, coul, genre] = ["◆", "amber", "decision"];
+  else if (txt.startsWith("garde-fou ✗")) [ico, coul, genre] = ["✗", "down", "err"];
+  else if (txt.startsWith("garde-fou ✓")) [ico, coul] = ["✓", "up"];
+  else if (txt.startsWith("ordre chiffré")) [ico, coul, genre] = ["→", "bleu", "ordre"];
+  return `<div class="fl g-${genre} f-action">${t}<span class="f-i ${coul}">${ico}</span><span class="f-agent">${lienTicker(agent)}</span><span class="f-txt">${esc(frNombres(txt))}</span></div>`;
+}
+
+function filActions(p, enCours) {
+  // tout, dans l'ordre : réveils du planificateur, passages, chaque outil et chaque agent, contrôles, ordres, exécutions
+  const items = [], flux = p.flux || [], date = datationFlux(p);
+  const datesFlux = flux.map(date);
+  const debut = datesFlux[0] ?? Infinity, fin = (p.fin ? new Date(p.fin).getTime() : Date.now()) + 5000;
+  // pendant le passage suivi en détail, le journal répète ce que les agents disent déjà : on garde le détail des agents
+  const doublon = /· (EXAONE \d+ j|ordre chiffré :|agents : note)/;
+  // réveils identiques à la suite (toutes les 30 min, rien à faire) : une seule ligne « ×N depuis HH:MM »
+  const actions = [];
+  for (const e of etat.actions || []) {
+    if (e.ts >= debut && e.ts <= fin && doublon.test(e.txt)) continue;
+    const prec = actions.at(-1);
+    if (prec && e.txt.startsWith("Réveil") && prec.txt === e.txt) { prec.fois = (prec.fois || 1) + 1; prec.ts = e.ts; continue; }
+    actions.push({ ...e, depuis: e.ts });
+  }
+  actions.forEach((e, i) => items.push({ ts: e.ts, rang: i, html: ligneAction(e) }));
+  const premierAnalyste = flux.findIndex((l) => ANALYSTES.has(l.agent) && l.genre !== "outil");
+  flux.forEach((l, i) => {
+    const html = (i === premierAnalyste ? ligneEquipe(p, enCours) : "") + ligneFlux(l, i === flux.length - 1, enCours);
+    items.push({ ts: datesFlux[i], rang: 100000 + i, html });
+  });
+  if (enCours && premierAnalyste < 0 && p.graphe) items.push({ ts: Date.now(), rang: 200000, html: ligneEquipe(p, enCours) });
+  items.sort((a, b) => a.ts - b.ts || a.rang - b.rang);
+  let html = "", jour = "";
+  for (const x of items) {
+    const j = new Date(x.ts).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+    if (j !== jour) { html += `<div class="f-jour">${esc(j)}</div>`; jour = j; }
+    html += x.html;
+  }
+  return { html, n: items.length };
+}
+
+function etatRobotHtml(p, enCours) {
+  const rb = etat.robot;
+  if (enCours) return `<div class="f-attente amber">⟳ ${esc(p.courant || "")} · ${esc(p.etape || "analyse en cours")}</div>`;
+  if (!rb) return "";
+  return rb.actif
+    ? `<div class="f-attente"><span class="up">●</span> robot actif · en attente · prochain passage ${esc(textePassage(rb))} · <span class="amber" data-chrono="${esc(rb.prochain_passage || "")}"></span></div>`
+    : `<div class="f-attente down">● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`;
+}
+
+function barresHtml(p) {
+  const agents = p.agents || [];
+  return BARRES.map(([nom, noms]) => {
+    const v = pourcent(agents, noms), actif = agents.some((a) => noms.includes(a.nom) && a.statut === "en_cours");
+    return `<div class="p-barre${actif ? " actif" : ""}"><span>${actif ? "▶" : v === 100 ? "✓" : "·"} ${nom}</span><div class="barre"><i style="--v:${v}%"></i></div><span>${v} %</span></div>`;
+  }).join("");
+}
+
+function poserFil(el, html, n, cle) {
+  // nouvelles lignes surlignées ; on suit le bas seulement si tu y étais déjà (tu peux remonter lire)
+  const enBas = el.scrollTop + el.clientHeight >= el.scrollHeight - 30, avant = etat[cle] || 0;
+  if (poser(el, html)) {
+    if (n > avant && avant) [...el.querySelectorAll(".fl")].slice(-(n - avant)).forEach((x) => x.classList.add("nouveau"));
+    if (enBas || !avant) el.scrollTop = el.scrollHeight;
+  }
+  etat[cle] = n;
+}
+
+function rendreActiviteSimple(p, enCours) {
+  // vue simple : le même fil complet que la console, dans sa propre zone de défilement
+  $("s-act-etat").textContent = enCours ? `● analyse en cours${p.courant ? " · " + p.courant : ""}` : p.fin ? `dernier passage ${quand(p.fin)}` : "";
+  const fil = filActions(p, enCours);
+  poserFil($("s-activite"), (fil.n ? fil.html : `<div class="muted">Aucune action enregistrée pour l'instant.</div>`) + etatRobotHtml(p, enCours), fil.n, "nbLignesSimple");
+  poser($("s-act-bas"), enCours ? barresHtml(p) : "");
+  rendreResumeSimple();
+}
+
+const jourNY = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+
+function rendreResumeSimple() {
+  // à la place de la courbe tant qu'Alpaca n'a pas deux jours de solde : les chiffres réels du robot
+  const el = $("s-perf-vide"); if (el.hidden) return;
+  const s = etat.stats || {}, d = s.decisions || {}, rb = etat.robot || {};
+  // jour de bourse de New York, comme le robot, le « déjà analysé » et le coût API du mois
+  const dAuj = (etat.journal || []).filter((x) => x.jour === jourNY()).length;
+  poser(el, `<div class="s-resume">
+    <div><span class="lbl">Prochain passage</span><b class="amber" data-chrono="${esc(rb.prochain_passage || "")}">–</b><small>${esc(rb.actif ? textePassage(rb) : "robot arrêté")}</small></div>
+    <div><span class="lbl">Décisions</span><b>${d.total || 0}</b><small>dont ${dAuj} aujourd'hui</small></div>
+    <div><span class="lbl">Ordres exécutés</span><b>${s.ordres_executes || 0}</b><small>${d.statut_envoyé || 0} envoyé(s) · ${d["statut_simulé"] || 0} simulé(s)</small></div>
+    <div><span class="lbl">Coût API · ce mois</span><b>${usd(etat.reglages?.cout_mois ?? 0)}</b><small>${usd(s.cout_total || 0)} au total</small></div>
+  </div><p class="muted s-resume-note">Courbe du solde dès le 2ᵉ jour.</p>`);
+  majChrono();
+}
+
+async function majActions() {
+  if (Date.now() - (etat.actionsT || 0) < 4000) return;
+  etat.actionsT = Date.now();
+  etat.actions = (await get("/api/actions")).evenements;
 }
 
 async function majConsole() {
   const p = await get("/api/progression"); etat.progression = p; majRobotUI();
-  const enCoursP = p.etat === "en_cours" && p.maj && Date.now() - new Date(p.maj) < 15 * 60 * 1000;
-  if (prefs.vue === "simple") rendreActiviteSimple(p, enCoursP);
-  if (prefs.vue !== "complete" || prefs.caches.includes("terminal")) return;
-  const c = await get("/api/console?n=60");
+  await majActions().catch(() => {});
   const enCours = p.etat === "en_cours" && p.maj && Date.now() - new Date(p.maj) < 15 * 60 * 1000;
+  if (prefs.vue === "simple") rendreActiviteSimple(p, enCours);
+  if (majConsole.etaitEnCours && !enCours) { majJournal(); majCompte(); majStats().catch(() => {}); }
+  majConsole.etaitEnCours = enCours;
+  if (prefs.vue !== "complete" || prefs.caches.includes("terminal")) return;
   $("t-etat").textContent = enCours ? "● passage en cours" : p.fin ? `dernier passage ${quand(p.fin)}` : "";
   $("b-analyser").disabled = enCours;
   const r = etat.reglages, rb = etat.robot;
 
-  // en-tête, comme dans le terminal de la vidéo
+  // en-tête : une ligne ; la configuration s'ouvre d'un clic sur « config »
   const mode = rb ? (rb.dry_run ? "simulation" : "paper") : "";
   const vivant = rb?.actif || enCours;
-  poser($("t-head"), `<div><span class="p">$</span> <b>tradingagents</b><span class="droite ${vivant ? "up" : "muted"}">● ${vivant ? "live" : "arrêté"} · ${esc(mode)}</span></div>`
-    + (r ? `<div class="up">✓ <span class="muted">deep think   </span> ${esc(r.modeles[1])}</div><div class="up">✓ <span class="muted">quick think  </span> ${esc(r.modeles[0])}</div>`
+  poser($("t-head"), `<div class="t-ligne"><span class="p">$</span> <b>tradingagents</b>`
+    + `<button type="button" class="t-info" id="t-info" aria-expanded="${!!prefs.info}" title="Modèles, équipe et sources de données">ⓘ config ${prefs.info ? "▴" : "▾"}</button>`
+    + `<span class="droite ${vivant ? "up" : "muted"}">● ${vivant ? "live" : "arrêté"} · ${esc(mode)}</span></div>`
+    + (prefs.info && r ? `<div class="t-config"><div class="up">✓ <span class="muted">deep think   </span> ${esc(r.modeles[1])}</div><div class="up">✓ <span class="muted">quick think  </span> ${esc(r.modeles[0])}</div>`
       + `<div class="up">✓ <span class="muted">analystes 4 · chercheurs 2 · équipe risque 3 · PM 1</span></div>`
-      + `<div class="up">✓ <span class="muted">données : alpaca + yahoo · ${esc(r.tickers.join(" "))} · news · macro FRED · EXAONE</span></div>` : ""));
+      + `<div class="up">✓ <span class="muted">données : alpaca + yahoo · ${esc(r.tickers.join(" "))} · news · macro FRED · EXAONE</span></div></div>` : ""));
 
-  // le flux réel : chaque ligne vient des outils, des agents, du robot ou d'Alpaca
-  const flux = regrouper(p.flux || []);
-  let html = "";
-  if (flux.length) {
-    const premierAnalyste = flux.findIndex((l) => ANALYSTES.has(l.agent) && l.genre !== "outil");
-    flux.forEach((l, i) => {
-      if (i === premierAnalyste) html += ligneEquipe(p, enCours);
-      html += ligneFlux(l, i === flux.length - 1, enCours);
-    });
-    if (enCours && premierAnalyste < 0 && p.graphe) html += ligneEquipe(p, enCours);
-  } else if (p.dernier) {
-    const d = p.dernier;
-    html = `<div class="muted">dernier passage : ${esc(quand(d.debut))} · ${esc(d.tickers)} · ${usd(d.cout_usd)}</div>`
-      + (d.decisions || []).map((x) => `<div><span class="up">✓</span> ${esc(x.ticker)} · ${esc(x.note)} → ${esc(x.action)}${x.qty ? " " + qte(x.qty) : ""} · ${esc(x.statut)}</div>`).join("");
-  } else html = `<div class="muted">Aucun passage pour l'instant.</div>`;
-  if (!enCours && rb) {
-    html += `<div class="f-sep">${SEP}</div>` + (rb.actif
-      ? `<div class="f-attente"><span class="up">●</span> robot actif · en attente · prochain passage ${esc(textePassage(rb))}</div>`
-      : `<div class="f-attente down">● robot arrêté · clique sur « Démarrer » pour qu'il travaille tout seul</div>`);
-  }
-  const fluxEl = $("t-flux"), enBas = fluxEl.scrollTop + fluxEl.clientHeight >= fluxEl.scrollHeight - 30;
-  const nbAvant = etat.nbLignesFlux || 0;
-  if (poser(fluxEl, html)) {
-    if (flux.length > nbAvant && nbAvant) fluxEl.querySelectorAll(".fl").forEach((el, i, tous) => { if (i >= tous.length - (flux.length - nbAvant)) el.classList.add("nouveau"); });
-    // la console suit les nouvelles lignes seulement si tu étais déjà en bas (tu peux remonter lire)
-    if (enBas || !nbAvant) fluxEl.scrollTop = fluxEl.scrollHeight;
-  }
-  etat.nbLignesFlux = flux.length;
+  // le fil complet : chaque action du robot et chaque mouvement du compte, rien d'inventé
+  const fil = filActions(p, enCours);
+  poserFil($("t-flux"), (fil.n ? fil.html : `<div class="muted">Aucune action enregistrée pour l'instant.</div>`)
+    + `<div class="f-sep">${SEP}</div>` + etatRobotHtml(p, enCours), fil.n, "nbLignesFlux");
 
-  // zone fixe du bas : positions en direct, état du graphe, barres de progression
-  const g = p.graphe || {}, agents = p.agents || [];
+  // zone fixe du bas : positions en direct ; l'avancement du graphe seulement pendant un passage
+  const g = p.graphe || {};
   const positions = (etat.compte?.positions || []).map((x) =>
-    `<div class="fl"><span class="f-t"></span><span class="f-i ${cls(x.gain)}">●</span><span class="f-agent">position ${esc(x.ticker)}</span><span class="f-txt"><span class="${cls(x.gain_pct)}">${pct(x.gain_pct)}</span> · ${qte(x.qty)} · px ${fmt(x.prix)} · ${esc(mode)}</span></div>`).join("");
-  const enTete = enCours
-    ? `<span class="amber">⟳ graphe des agents en cours${p.courant ? " · " + esc(p.courant) : ""}…</span>`
-    : g.fin ? `<span>graphe terminé <span class="up">✓</span> → <b>${esc(g.resultat || "")}</b></span>` : `<span class="muted">graphe des agents</span>`;
-  const barres = BARRES;
-  poser($("t-pin"), positions
-    + `<div class="p-graphe">${enTete}<span class="muted">tokens ${milliers(g.tokens)} · ${usd(g.cout || 0)}</span></div>`
-    + barres.map(([nom, noms]) => {
-      const v = pourcent(agents, noms), actif = agents.some((a) => noms.includes(a.nom) && a.statut === "en_cours");
-      return `<div class="p-barre${actif ? " actif" : ""}"><span>${actif ? "▶" : v === 100 ? "✓" : "·"} ${nom}</span><div class="barre"><i style="--v:${v}%"></i></div><span>${v} %</span></div>`;
-    }).join(""));
+    `<div class="fl"><span class="f-t"></span><span class="f-i ${cls(x.gain)}">●</span><span class="f-agent">position ${esc(x.ticker)}</span><span class="f-txt"><span class="${cls(x.gain_pct)}">${pct(x.gain_pct)}</span> · ${qte(x.qty)} · px ${fmt(x.prix)} · stop ${x.stop ? fmt(x.stop) : "–"} · objectif ${x.objectif ? fmt(x.objectif) : "–"}</span></div>`).join("");
+  const avancement = enCours
+    ? `<div class="p-graphe"><span class="amber">⟳ graphe des agents${p.courant ? " · " + esc(p.courant) : ""}…</span><span class="muted">tokens ${milliers(g.tokens)} · ${usd(g.cout || 0)}</span></div>` + barresHtml(p)
+    : "";
+  poser($("t-pin"), positions + avancement);
 
   // barre d'état, comme en bas du terminal de la vidéo
   const s = etat.stats || {}, h = etat.horloge || {};
   const pnl = etat.compte ? etat.compte.total_pct : null;
   poser($("t-status"), `pnl <span class="${cls(pnl)}">${pct(pnl, 1)}</span> ${esc(mode)} · ordres ${s.ordres_executes ?? 0}`
-    + ` · moy. ${s.duree_moyenne_s ? fmt(s.duree_moyenne_s / 60, 1) + " min" : "–"} par analyse · données 0 $/mois · latence ${h.latence_ms != null ? h.latence_ms + " ms" : "–"}`);
-
-  // journal technique, replié
-  const lignes = (c.lignes || []).slice(-40);
-  const avantLog = $("t-log")._html;
-  poser($("t-log"), lignes.length ? `<details${etat.journalOuvert ? " open" : ""}><summary>journal technique du ${esc((c.fichier || "").replace(".log", ""))} (${lignes.length} lignes)</summary>`
-    + lignes.map((l) => `<div class="${/ERROR|échec/.test(l) ? "err" : /ACHAT|VENTE|envoyé/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("") + "</details>" : "");
-  if ($("t-log")._html !== avantLog) $("t-log").querySelector("details")?.addEventListener("toggle", (e) => (etat.journalOuvert = e.target.open));
-  if (majConsole.etaitEnCours && !enCours) { majJournal(); majCompte(); majStats().catch(() => {}); }
-  majConsole.etaitEnCours = enCours;
+    + ` · moy. ${s.duree_moyenne_s ? fmt(s.duree_moyenne_s / 60, 1) + " min" : "–"} par analyse · latence ${h.latence_ms != null ? h.latence_ms + " ms" : "–"}`);
+  majChrono();
 }
 
 // ---------------------------------------------------------------- performance
 
 function creerPerf(el) {
-  const g = LightweightCharts.createChart(el, { ...optionsGraphe, timeScale: { borderColor: "#1F2836" }, handleScroll: false, handleScale: false });
-  g.robot = g.addAreaSeries({ lineColor: "#4C8DFF", topColor: "rgba(76,141,255,.25)", bottomColor: "rgba(76,141,255,0)", lineWidth: 2, title: "Robot" });
-  g.spy = g.addLineSeries({ color: "#7C889D", lineWidth: 1.5, lineStyle: 2, title: "SPY" });
+  const g = LightweightCharts.createChart(el, { ...optionsGraphe, timeScale: { borderColor: C.bord }, handleScroll: false, handleScale: false });
+  g.robot = g.addAreaSeries({ lineColor: C.or, topColor: "rgba(212,175,55,.25)", bottomColor: "rgba(212,175,55,0)", lineWidth: 2, title: "Robot" });
+  g.spy = g.addLineSeries({ color: C.texte, lineWidth: 1.5, lineStyle: 2, title: "SPY" });
   new ResizeObserver(() => g.applyOptions({ width: el.clientWidth, height: el.clientHeight })).observe(el);
   return g;
 }
@@ -684,7 +854,7 @@ async function chargerHistorique() {
   etat.historique = await get("/api/historique");
   const h = etat.historique;
   const spy = h.spy.length > 1 ? h.spy[h.spy.length - 1].valeur / h.spy[0].valeur - 1 : null;
-  $("s-spy").innerHTML = spy == null ? "–" : `<span class="${cls(spy)}">${pct(spy)}</span>`;
+  $("s-spy").innerHTML = spy == null ? `<span class="muted petit-txt">comparaison dès le 2ᵉ jour</span>` : `<span class="${cls(spy)}">${pct(spy)}</span>`;
   return h;
 }
 function remplirPerf(g, h) {
@@ -703,9 +873,73 @@ async function majPerf() {
 async function majPerfSimple() {
   const h = await chargerHistorique();
   const vide = h.points.length < 2;
-  $("s-perf-vide").hidden = !vide;
-  if (vide) return;
+  $("s-perf-vide").hidden = !vide; $("s-perf").hidden = vide;
+  if (vide) { rendreResumeSimple(); return; }
   graphePerfSimple = graphePerfSimple || creerPerf($("s-perf")); remplirPerf(graphePerfSimple, h);
+}
+
+// ---------------------------------------------------------------- journal des trades et indicateurs
+
+const R = (x) => (x == null ? "–" : `${x >= 0 ? "+" : "−"}${fmt(Math.abs(x), 2)} R`);
+const SORTIES = { objectif: "objectif", stop: "stop", "décision": "décision du robot" };
+const dd = (x) => (x == null ? "–" : x === 0 ? "0,00 %" : pct(x));  // un drawdown est négatif ou nul, jamais « + »
+
+function tuile(label, valeur, detail = "", classe = "") {
+  return `<div class="kpi-t"><span class="lbl">${label}</span><b class="${classe}">${valeur}</b>${detail ? `<small>${detail}</small>` : ""}</div>`;
+}
+
+function rendreKpis(p) {
+  // capital : rendement, Sharpe, drawdown ; trades : réussite, espérance, profit factor (trades clôturés seulement)
+  const c = p.capital, r = p.resume;
+  return tuile("Rendement", pct(c.rendement), c.spy != null ? `SPY ${pct(c.spy)} · écart ${pct(c.ecart_spy)}` : "SPY : dès le 2ᵉ jour", cls(c.rendement))
+    + tuile("Sharpe", c.sharpe == null ? "–" : fmt(c.sharpe, 2), c.sharpe == null ? `≥ 20 jours requis · ${c.jours} j suivis` : `volatilité ${pct(c.volatilite, 1)} / an`)
+    + tuile("Drawdown max", dd(c.drawdown_max), `actuel ${dd(c.drawdown_actuel)}`, c.drawdown_max < 0 ? "down" : "")
+    + tuile("Trades", `${r.clotures}`, `clôturés · ${r.ouverts} ouvert(s)`)
+    + tuile("Taux de réussite", r.taux_reussite == null ? "–" : pct(r.taux_reussite, 0).replace("+", ""), `${r.gagnants} gagnant(s) · ${r.perdants} perdant(s)`)
+    + tuile("Espérance", r.esperance == null ? "–" : usdSigne(r.esperance), `par trade · ${R(r.esperance_r)}`, cls(r.esperance))
+    + tuile("Profit factor", r.profit_factor == null ? "–" : fmt(r.profit_factor, 2), `gain moyen ${usdSigne(r.gain_moyen)} · perte moyenne ${usdSigne(r.perte_moyenne)}`)
+    + tuile("P&L réalisé", usdSigne(r.pnl_realise), `objectif ${r.par_sortie.objectif} · stop ${r.par_sortie.stop} · décision ${r.par_sortie["décision"]}`, cls(r.pnl_realise));
+}
+
+function ligneTrade(t) {
+  const duree = t.duree_j == null ? "en cours" : t.duree_j < 1 ? `${fmt(t.duree_j * 24, 1)} h` : `${fmt(t.duree_j, 1)} j`;
+  const cloture = t.statut === "ouvert" ? `<span class="badge simulé">ouvert</span>` : SORTIES[t.sortie] || "–";
+  return `<tr class="clic" data-t="${esc(t.ticker)}" title="${esc((t.raisons || []).join(" · ") || t.note || "")}">
+    <td>${quand(t.ouverture)}</td><td><b>${esc(t.ticker)}</b></td><td>${t.sens === "long" ? "Long" : "Short"}</td><td>${qte(t.qty)}</td>
+    <td>${fmt(t.prix_entree)}</td><td>${t.prix_sortie ? fmt(t.prix_sortie) : "–"}</td><td>${t.stop_initial ? fmt(t.stop_initial) : "–"}</td>
+    <td class="${cls(t.pnl)}">${usdSigne(t.pnl)}${t.statut === "ouvert" ? " <small class=\"muted\">latent</small>" : ""}</td>
+    <td class="${cls(t.pnl_pct)}">${pct(t.pnl_pct)}</td><td class="${cls(t.r)}">${R(t.r)}</td><td>${duree}</td><td>${cloture}</td></tr>`;
+}
+
+async function majPerformance() {
+  const p = await get("/api/performance"); etat.performance = p;
+  const kpis = rendreKpis(p);
+  poser($("perf-kpis"), kpis); poser($("s-perf-kpis"), kpis);
+  $("s-perf-etat").textContent = p.capital.jours ? `${p.capital.jours} jour(s) suivi(s)` : "";
+  poser($("trades"), p.trades.length ? p.trades.map(ligneTrade).join("")
+    : `<tr><td colspan="12" class="vide">Aucun trade pour l'instant : le premier apparaîtra dès qu'un ordre sera exécuté.</td></tr>`);
+  $("trades").querySelectorAll("tr.clic").forEach((tr) => (tr.onclick = () => choisir(tr.dataset.t)));
+}
+
+// ---------------------------------------------------------------- filtre EXAONE
+
+async function majFiltre() {
+  const f = await get("/api/filtre"), l = f.lignes;
+  if (!f.horodatage) {
+    $("filtre-resume").textContent = etat.reglages?.filtre?.actif ? "Aucun crible pour l'instant : le premier aura lieu au prochain passage." : "Filtre inactif : mets FILTRE=true dans le .env pour passer un large univers au crible.";
+    poser($("filtre"), ""); return;
+  }
+  const passes = l.filter((x) => x.prob_hausse != null).length, seuils = l.filter((x) => x.score != null).length;
+  const retenus = l.filter((x) => x.retenu).map((x) => x.ticker);
+  $("filtre-resume").innerHTML = `Crible du ${esc(quand(f.horodatage))} · <b>${passes}</b> tickers évalués par EXAONE · <b>${seuils}</b> au-dessus des seuils · `
+    + `<b class="amber">${retenus.length} retenu(s) pour Claude</b>${retenus.length ? " : " + retenus.map(esc).join(", ") : ""} · ${l.length - passes} écarté(s) avant prévision`;
+  poser($("filtre"), l.map((x) => `<tr class="clic${x.retenu ? " retenu" : ""}" data-t="${esc(x.ticker)}">
+    <td><b>${esc(x.ticker)}</b></td><td>${x.groupe === "crypto" ? "Crypto" : "Action"}</td><td>${x.prix ? fmt(x.prix) : "–"}</td>
+    <td class="${x.prob_hausse == null ? "" : x.prob_hausse >= 0.5 ? "up" : "down"}">${x.prob_hausse == null ? "–" : fmt(x.prob_hausse * 100, 0) + " %"}</td>
+    <td class="${cls(x.mediane_pct)}">${pct(x.mediane_pct, 1)}</td><td>${x.largeur_pct == null ? "–" : fmt(x.largeur_pct * 100, 1) + " %"}</td>
+    <td>${x.ratio == null ? "–" : fmt(x.ratio, 2)}</td><td>${x.score == null ? "–" : fmt(x.score, 2)}</td>
+    <td>${x.retenu ? `<span class="badge envoyé">${esc(x.raison)}</span>` : `<span class="muted">${esc(x.raison)}</span>`}</td></tr>`).join(""));
+  $("filtre").querySelectorAll("tr.clic").forEach((tr) => (tr.onclick = () => choisir(tr.dataset.t)));
 }
 
 // ---------------------------------------------------------------- historique (base SQLite)
@@ -766,18 +1000,58 @@ $("b-affichage").addEventListener("click", (e) => {
   e.stopPropagation();
   const pop = $("pop-affichage"); pop.hidden = !pop.hidden; $("b-affichage").setAttribute("aria-expanded", String(!pop.hidden));
 });
-document.addEventListener("click", (e) => { if (!e.target.closest(".menu-aff")) $("pop-affichage").hidden = true; });
+$("sante").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("pop-sante"); pop.hidden = !pop.hidden; $("sante").setAttribute("aria-expanded", String(!pop.hidden));
+});
+document.addEventListener("click", (e) => {
+  document.querySelectorAll(".menu-aff").forEach((m) => { if (!m.contains(e.target)) m.querySelector(".pop").hidden = true; });
+});
 document.querySelectorAll('input[name="disp"]').forEach((r) => r.addEventListener("change", () => { prefs.disp = r.value; sauverPrefs(); appliquerPrefs(); }));
 document.querySelectorAll("[data-panneau]").forEach((c) => c.addEventListener("change", () => {
   prefs.caches = c.checked ? prefs.caches.filter((x) => x !== c.dataset.panneau) : [...new Set([...prefs.caches, c.dataset.panneau])];
   sauverPrefs(); appliquerPrefs();
 }));
-$("b-plein").addEventListener("click", async () => {
+async function basculerPleinEcran() {
   try {
     if (document.fullscreenElement) await document.exitFullscreen(); else await document.documentElement.requestFullscreen();
   } catch { toast("Plein écran indisponible ici : appuie sur F11."); }
+}
+$("b-plein").addEventListener("click", basculerPleinEcran);
+$("b-plein-haut").addEventListener("click", basculerPleinEcran);
+document.addEventListener("fullscreenchange", () => {
+  const on = !!document.fullscreenElement;
+  $("b-plein").textContent = on ? "Quitter le plein écran" : "Plein écran";
+  $("b-plein-haut").textContent = on ? "✕" : "⛶"; $("b-plein-haut").title = on ? "Quitter le plein écran (Échap)" : "Tout le tableau de bord en plein écran";
+  $("b-plein-haut").setAttribute("aria-pressed", on);
 });
-document.addEventListener("fullscreenchange", () => ($("b-plein").textContent = document.fullscreenElement ? "Quitter le plein écran" : "Plein écran"));
+document.addEventListener("click", (e) => {
+  // replier, fermer et rouvrir les panneaux ; le choix est gardé dans ce navigateur
+  const b = e.target.closest("[data-replier], [data-fermer], [data-rouvrir]"); if (!b) return;
+  const basculer = (liste, z, oui) => (oui ? [...new Set([...liste, z])] : liste.filter((x) => x !== z));
+  if (b.dataset.replier) prefs.replies = basculer(prefs.replies, b.dataset.replier, !prefs.replies.includes(b.dataset.replier));
+  else if (b.dataset.fermer) prefs.caches = basculer(prefs.caches, b.dataset.fermer, true);
+  else prefs.caches = basculer(prefs.caches, b.dataset.rouvrir, false);
+  sauverPrefs(); appliquerPrefs();
+});
+// console et activité : un ticker s'affiche sur le graphique d'un clic, une ligne coupée se déplie
+for (const id of ["t-flux", "s-activite"]) {
+  $(id).addEventListener("click", (e) => {
+    const lien = e.target.closest(".f-lien");
+    if (lien) {
+      if (prefs.vue !== "complete") { prefs.vue = "complete"; sauverPrefs(); appliquerPrefs(); }
+      choisir(lien.dataset.t); return;
+    }
+    const l = e.target.closest(".depliable"); if (!l || getSelection().toString()) return;
+    etat.deplies.has(l.dataset.cle) ? etat.deplies.delete(l.dataset.cle) : etat.deplies.add(l.dataset.cle);
+    $(id)._html = null; majConsole().catch(() => {});
+  });
+}
+$("t-head").addEventListener("click", (e) => {
+  if (!e.target.closest("#t-info")) return;
+  prefs.info = !prefs.info; sauverPrefs(); majConsole().catch(() => {});
+});
+$("b-present").addEventListener("click", cadrer);
 $("b-agrandir").addEventListener("click", () => {
   const p = $("p-chart"), on = !p.classList.contains("agrandi");
   p.classList.toggle("agrandi", on); $("b-agrandir").textContent = on ? "✕" : "⤢"; $("b-agrandir").title = on ? "Réduire (Échap)" : "Agrandir le graphique";
@@ -786,7 +1060,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (!$("modal").hidden) $("m-non").click();
   else if ($("p-chart").classList.contains("agrandi")) $("b-agrandir").click();
-  $("pop-affichage").hidden = true;
+  document.querySelectorAll(".menu-aff .pop").forEach((p) => { p.hidden = true; });
 });
 
 $("tfs").addEventListener("click", async (e) => {
@@ -799,20 +1073,41 @@ $("t-ema").addEventListener("change", dessinerEma);
 $("t-zones").addEventListener("change", dessinerCone);
 $("t-exaone").addEventListener("change", dessinerCone);
 document.querySelector(".onglets").addEventListener("click", (e) => {
-  const b = e.target.closest("button"); if (!b) return;
+  const b = e.target.closest("button[data-tab]"); if (!b) return;
+  if (prefs.replies.includes("bas")) { prefs.replies = prefs.replies.filter((x) => x !== "bas"); sauverPrefs(); appliquerPrefs(); }
   document.querySelectorAll(".onglets button").forEach((x) => x.classList.toggle("on", x === b));
   document.querySelectorAll(".tab").forEach((x) => (x.hidden = x.id !== `tab-${b.dataset.tab}`));
-  if (b.dataset.tab === "perf") majPerf().catch(() => {});
+  if (b.dataset.tab === "perf") { majPerf().catch(() => {}); majPerformance().catch(() => {}); }
+  if (b.dataset.tab === "trades") majPerformance().catch(() => {});
+  if (b.dataset.tab === "filtre") majFiltre().catch(() => {});
 });
 $("b-analyser").addEventListener("click", async () => {
-  const r = etat.robot || {};
-  const ok = await confirmer(`Analyser ${etat.ticker} maintenant ?`,
-    `L'équipe d'agents Claude va analyser ${etat.ticker} (≈ 4 minutes, ≈ 0,22 $).\n`
-    + (r.dry_run ? "Mode SIMULATION : aucun ordre ne sera envoyé." : "Mode ORDRES ACTIFS : si les garde-fous l'autorisent, un ordre partira sur le compte test."), "Lancer (≈ 0,22 $)");
+  const r = etat.robot || {}, t = etat.ticker;
+  // déjà analysé aujourd'hui (jour de New York, comme le robot) : on le dit avant de faire payer une seconde fois
+  const jour = jourNY();
+  const faites = etat.journal.filter((x) => x.ticker === t && estAnalyse(x) && x.jour === jour);
+  const deja = faites.length
+    ? `Déjà analysé ${faites.length} fois aujourd'hui (dernière à ${heure(faites[0].horodatage)} : ${faites[0].note} → ${faites[0].action}). `
+      + "Tant que le marché n'a pas nettement bougé, une nouvelle analyse donnera très probablement la même réponse.\n\n"
+    : "";
+  const ok = await confirmer(faites.length ? `Relancer l'analyse de ${t} ?` : `Analyser ${t} maintenant ?`,
+    deja + `L'équipe d'agents Claude va analyser ${t} (≈ 4 minutes, ≈ 0,22 $ ; API ce mois : ${usd(etat.reglages?.cout_mois)}).\n`
+    + (r.dry_run ? "Mode SIMULATION : aucun ordre ne sera envoyé." : "Mode ORDRES ACTIFS : si les garde-fous l'autorisent, un ordre partira sur le compte test."),
+    faites.length ? "Relancer quand même (≈ 0,22 $)" : "Lancer (≈ 0,22 $)", faites.length > 0);
   if (!ok) return;
-  try { await post("/api/analyser", { ticker: etat.ticker }); toast(`Analyse de ${etat.ticker} lancée : suis-la dans la console.`); setTimeout(majConsole, 1500); }
+  try { await post("/api/analyser", { ticker: t }); toast(`Analyse de ${t} lancée : suis-la dans la console.`); setTimeout(majConsole, 1500); }
   catch (e) { toast(`Impossible de lancer : ${e.message}`); }
 });
+
+// ---------------------------------------------------------------- version du serveur
+
+async function verifierVersion() {
+  // un serveur lancé avant une mise à jour du code (ou trop ancien pour connaître cette route) : bandeau « relance »
+  let ancien = false;
+  try { ancien = !(await get("/api/version")).a_jour; } catch (e) { ancien = /^404/.test(e.message); }
+  $("bandeau-maj").hidden = !ancien;
+  return ancien;
+}
 
 // ---------------------------------------------------------------- boucles de rafraîchissement
 
@@ -821,10 +1116,11 @@ function boucle(fn, ms) {
   tour();
 }
 
-setInterval(() => { const e = $("c-utc"); if (e) e.textContent = new Date().toISOString().slice(11, 19) + " (UTC)"; }, 1000);
+setInterval(() => { const e = $("c-utc"); if (e) e.textContent = new Date().toISOString().slice(11, 19) + " (UTC)"; majChrono(); majHorsEcran(); }, 1000);
 appliquerPrefs();
 (async () => {
-  try { await majReglages(); } catch { toast("Serveur injoignable"); }
+  try { await majReglages(); } catch (e) { if (!(await verifierVersion())) toast(e instanceof TypeError && /fetch/i.test(e.message) ? "Serveur injoignable" : `Réglages illisibles : ${e.message}`); }
+  boucle(verifierVersion, 30000);
   boucle(majRobot, 10000);
   boucle(majCompte, 5000);
   (function boucleConsole() {
@@ -838,7 +1134,10 @@ appliquerPrefs();
   boucle(majJournal, 15000);
   boucle(majReglages, 30000);
   boucle(majHorloge, 30000);
+  boucle(majSante, 60000);
   boucle(majStats, 60000);
+  boucle(majPerformance, 60000);
+  boucle(majFiltre, 60000);
   boucle(majWatchlist, 2000);
   setInterval(majBadgeLive, 1000);
   boucle(chargerBougies, 15000);

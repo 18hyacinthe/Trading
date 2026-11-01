@@ -57,6 +57,17 @@ class Reglages:
     ratio_gain_risque_min: float  # en dessous : pas d'achat
     forecast_horizon: int
     capital_depart: float = 100_000.0  # pour calculer le profit depuis le début
+    # filtre EXAONE : un large univers passé au crible gratuitement, Claude n'analyse que les meilleurs candidats
+    filtre: bool = False
+    univers_actions: int = 100        # actions les plus échangées du jour (classement Alpaca)
+    candidats_max: int = 3            # analyses Claude par passage, en plus des positions détenues
+    prob_hausse_min: float = 0.55     # probabilité de hausse EXAONE minimale
+    prix_min: float = 5.0             # pas de penny stocks
+    volume_min_usd: float = 20_000_000.0  # liquidité minimale (volume du jour × prix)
+    # gestion des positions, à chaque réveil du planificateur (gratuit)
+    sortie_horizon: bool = True       # vendre quand la prévision EXAONE est échue sans stop ni objectif touché
+    stop_suiveur: bool = True         # relever le stop quand le gain atteint 1 R (jamais le baisser)
+    correlation_max: float = 0.8      # pas d'achat trop corrélé à une position déjà détenue
 
     @property
     def modeles(self) -> tuple[str, str]:
@@ -102,4 +113,13 @@ def charger() -> Reglages:
         ratio_gain_risque_min=_float("RATIO_GAIN_RISQUE_MIN", 1.0),
         forecast_horizon=int(_float("FORECAST_HORIZON", 5)),
         capital_depart=_float("CAPITAL_DEPART", 100_000),
+        filtre=_bool("FILTRE", False),
+        univers_actions=int(_float("UNIVERS_ACTIONS", 100)),
+        candidats_max=int(_float("CANDIDATS_MAX", 3)),
+        prob_hausse_min=_float("PROB_HAUSSE_MIN", 0.55),
+        prix_min=_float("PRIX_MIN", 5),
+        volume_min_usd=_float("VOLUME_MIN_USD", 20_000_000),
+        sortie_horizon=_bool("SORTIE_HORIZON", True),
+        stop_suiveur=_bool("STOP_SUIVEUR", True),
+        correlation_max=_float("CORRELATION_MAX", 0.8),
     )

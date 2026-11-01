@@ -58,3 +58,11 @@ def test_without_crypto_saturday_waits_for_monday():
     from robot.robot_du_jour import prochain_passage
     quand, pour = prochain_passage(_horloge(False, SAM, LUN_OUV, LUN_CLO), SAM, False, False, False)
     assert (quand, pour) == (datetime(2026, 11, 2, 19, 45, tzinfo=UTC), "actions")
+
+
+def test_after_midnight_utc_saturday_crypto_does_not_hide_sunday_evening():
+    # dimanche 00 h 08 UTC = samedi soir à New York : la crypto « faite » est celle de samedi
+    from robot.robot_du_jour import prochain_passage
+    t = datetime(2026, 11, 1, 0, 8, tzinfo=UTC)
+    quand, pour = prochain_passage(_horloge(False, t, LUN_OUV, LUN_CLO), t, False, True, True)
+    assert (quand, pour) == (datetime(2026, 11, 1, 19, 0, tzinfo=UTC), "crypto")

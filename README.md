@@ -29,23 +29,36 @@ Un robot qui analyse chaque jour une liste d'actions et de cryptos, décide d'ac
 
 ## 1. Comment le robot fonctionne
 
-Chaque jour de bourse, environ une heure avant la clôture de New York, pour chaque ticker :
+Chaque jour de bourse, environ une heure avant la clôture de New York, le robot commence par un crible (si `FILTRE=true`) :
+
+```
+0. Filtre        les 200 actions les plus échangées du jour + toutes les cryptos USD   (ton PC, gratuit, ≈ 2 min)
+                 → exclus d'office : OTC, ETF à effet de levier ou inverses
+                 → une prévision EXAONE par ticker, puis les seuils : prix ≥ 5 $, volume ≥ 20 M$,
+                   hausse ≥ 60 %, médiane en hausse, gain/risque ≥ 1,5, fourchette non plate
+                 → score = hausse médiane ÷ largeur de la fourchette 80 %
+                 → retenus : les positions détenues (toujours réévaluées) + les 3 meilleurs scores
+```
+
+Puis, pour chaque ticker retenu :
 
 ```
 1. Données       prix sur 2 ans, news, résultats financiers, macro (FRED)
 2. EXAONE        prévision à 5 jours : médiane, fourchettes, probabilité de hausse      (ton PC, gratuit)
-3. Analystes     Market, News, Fundamentals, Quant EXAONE                              (Claude Haiku)
+3. Analystes     Market, News, Fundamentals (actions seulement), Quant EXAONE          (Claude Haiku)
 4. Débat         chercheur haussier contre chercheur baissier, puis Research Manager   (Haiku + Opus)
 5. Trader        proposition d'ordre, stop calé sur les quantiles EXAONE               (Haiku)
 6. Risque        3 agents (agressif, neutre, prudent), puis Portfolio Manager           (Haiku + Opus)
                  → note finale : Buy / Overweight / Hold / Underweight / Sell
 7. Ordre chiffré la note devient une quantité, un stop et un objectif                  (code)
-8. Garde-fous    8 contrôles ; un seul en échec bloque l'ordre                          (code)
+8. Garde-fous    9 contrôles ; un seul en échec bloque l'ordre                          (code)
 9. Alpaca        ordre envoyé au compte test (ou seulement affiché si DRY_RUN=true)
 10. Historique   décision notée dans la base SQLite, ordres et solde recopiés d'Alpaca
 ```
 
-La crypto (BTC/USD, ETH/USD) est analysée en même temps que les actions, et aussi les jours sans bourse (week-ends, jours fériés), entre 19 h et 21 h UTC.
+La crypto est analysée en même temps que les actions, et aussi les jours sans bourse (week-ends, jours fériés), entre 19 h et 21 h UTC.
+
+Le résultat de chaque crible (chaque ticker, son score et la raison de son rejet) est gardé dans la base et visible dans l'onglet **Filtre** du tableau de bord. Avec `FILTRE=false`, le robot analyse seulement les `TICKERS`, comme avant.
 
 ---
 
@@ -62,7 +75,7 @@ En ligne de commande : `.\.venv\Scripts\python.exe -m robot.web`
 | Contrôle (en haut) | Effet |
 |---|---|
 | **Démarrer** | Installe le lancement automatique s'il manque (`planificateur.ps1`) et met `ARRET_URGENCE=false`. Le robot passe ensuite chaque jour de bourse avant la clôture de New York. |
-| **Arrêter** | Met `ARRET_URGENCE=true` et interrompt un passage en cours. Les stops et objectifs déjà posés chez Alpaca restent actifs. |
+| **Arrêter** | Met `ARRET_URGENCE=true` et interrompt un passage en cours, jamais au milieu d'un ordre : si un ordre part ou qu'un stop est reposé, l'arrêt attend la fin (90 s au plus). Les stops et objectifs déjà posés chez Alpaca restent actifs. |
 | **SIMULATION / ORDRES ACTIFS** | Clique sur la pastille pour basculer `DRY_RUN`. Une confirmation est demandée à chaque fois. |
 
 **Deux vues** (boutons en haut à droite) :
@@ -88,7 +101,7 @@ Le bouton ⤢ agrandit le graphique seul (Échap pour revenir). Tes choix sont g
 
 Le bouton **« Analyser maintenant »** lance le robot sur le ticker affiché. C'est **le seul élément payant** (≈ 0,22 $) : une confirmation est demandée avant le lancement, avec le coût et l'état de `DRY_RUN`.
 
-Tout le reste ne lit que des données gratuites : Alpaca (compte, ordres, cours IEX), le journal et EXAONE.
+Tout le reste ne lit que des données gratuites : Alpaca (compte, ordres, cours IEX et SIP différé), le journal et EXAONE.
 
 ### L'historique (base SQLite)
 
@@ -229,6 +242,22 @@ L'interface terminal de TradingAgents (questions interactives, agents en direct)
 
 Ouvre `.env` avec le Bloc-notes. Une modification est prise en compte au passage suivant du robot.
 
+### Pourquoi ces valeurs
+
+Elles suivent les règles classiques de gestion du risque. Elles ne garantissent aucun gain : elles visent une **espérance positive** et des **pertes contenues**, à vérifier sur la durée dans l'onglet Performance.
+
+| Principe | Réglages | Effet |
+|---|---|---|
+| Perdre peu quand on se trompe | `RISQUE_PAR_TRADE_PCT=1` | Un stop touché coûte environ 1 % du capital ; 10 pertes d'affilée ≈ −10 % |
+| Gagner plus qu'on ne risque | `RATIO_GAIN_RISQUE_MIN=1.5` | Rentable dès 40 % de trades gagnants |
+| Ne trader que les signaux nets | `PROB_HAUSSE_MIN=0.60`, `CANDIDATS_MAX=3` | Moins de trades, de meilleure qualité, coût API maîtrisé |
+| Chercher large | `UNIVERS_ACTIONS=200` | Plus d'occasions au même coût (le crible est gratuit) |
+| Ne pas tout miser sur un pari | `MAX_POSITIONS=5`, `MAX_POSITION_PCT=10`, `CORRELATION_MAX=0.8` | 5 % de risque au pire, réparti sur des lignes qui ne bougent pas ensemble |
+| Couper la journée qui tourne mal | `MAX_PERTE_JOUR_PCT=3` | Plus d'achat après −3 % dans la journée |
+| Laisser courir les gains, couper les thèses échues | `STOP_SUIVEUR=true`, `SORTIE_HORIZON=true` | Les gains sont protégés dès 1 R ; une prévision périmée ne bloque pas le capital |
+
+Une copie de ton ancien `.env` est gardée dans `.env.avant-reglages` (jamais envoyée sur GitHub).
+
 ### Clés
 
 | Réglage | Rôle | Obligatoire |
@@ -240,7 +269,7 @@ Ouvre `.env` avec le Bloc-notes. Une modification est prise en compte au passage
 
 ### Fonctionnement
 
-| Réglage | Valeur actuelle | Effet |
+| Réglage | Valeur conseillée | Effet |
 |---|---|---|
 | `MODE` | `paper` | Seule valeur acceptée : le robot refuse de se connecter à un compte réel |
 | `DRY_RUN` | `true` | `true` : affiche les ordres sans les envoyer. `false` : envoie au compte test |
@@ -249,15 +278,36 @@ Ouvre `.env` avec le Bloc-notes. Une modification est prise en compte au passage
 | `VARIANTE` | `economique` | `economique` = Haiku + Opus (≈ 0,22 $ par ticker). `equilibree` = Sonnet + Opus (plus cher, raisonnement plus fin) |
 | `FORECAST_HORIZON` | `5` | Nombre de jours de bourse prévus par EXAONE |
 
+### Filtre EXAONE
+
+| Réglage | Valeur conseillée | Effet |
+|---|---|---|
+| `FILTRE` | `true` | `true` : crible d'un large univers avant les analyses Claude. `false` : seuls les `TICKERS` sont analysés |
+| `UNIVERS_ACTIONS` | `200` | Nombre d'actions les plus échangées du jour (classement Alpaca) passées au crible, en plus des cryptos USD et des `TICKERS` |
+| `CANDIDATS_MAX` | `3` | Analyses Claude par passage, en plus des positions détenues (toujours réévaluées) |
+| `PROB_HAUSSE_MIN` | `0.60` | Probabilité de hausse EXAONE minimale pour être candidat : seuls les signaux nets passent |
+| `PRIX_MIN` | `5` | Prix minimal d'une action (pas de penny stocks) |
+| `VOLUME_MIN_USD` | `20000000` | Volume du jour minimal, en dollars |
+
+`RATIO_GAIN_RISQUE_MIN` (ci-dessous) sert aussi de seuil au filtre.
+
+### Gestion des positions
+
+| Réglage | Valeur conseillée | Effet |
+|---|---|---|
+| `SORTIE_HORIZON` | `true` | Vendre une position quand la prévision est échue (`FORECAST_HORIZON` jours) sans stop ni objectif touché |
+| `STOP_SUIVEUR` | `true` | Relever le stop quand le gain atteint 1 R, puis le faire suivre le prix à 1 R |
+| `CORRELATION_MAX` | `0.8` | 9e garde-fou : pas d'achat corrélé à plus de 0,8 avec une position détenue |
+
 ### Limites de risque
 
-| Réglage | Valeur actuelle | Effet |
+| Réglage | Valeur conseillée | Effet |
 |---|---|---|
 | `MAX_POSITION_PCT` | `10` | Une ligne ne dépasse jamais 10 % du capital |
 | `MAX_POSITIONS` | `5` | 5 positions ouvertes au maximum |
 | `MAX_PERTE_JOUR_PCT` | `3` | Si le compte perd 3 % dans la journée : plus aucun achat ce jour-là (les ventes restent possibles) |
 | `RISQUE_PAR_TRADE_PCT` | `1` | Si le stop est touché, la perte est d'environ 1 % du capital |
-| `RATIO_GAIN_RISQUE_MIN` | `1.0` | Pas d'achat si le gain visé (jusqu'à l'objectif) est plus petit que la perte possible (jusqu'au stop) |
+| `RATIO_GAIN_RISQUE_MIN` | `1.5` | Pas d'achat si le gain visé (jusqu'à l'objectif) est inférieur à 1,5 fois la perte possible (jusqu'au stop). Avec 1,5, le robot est rentable dès 40 % de trades gagnants (1 ÷ (1 + 1,5)) ; avec 1,0, il en faudrait plus de 50 % |
 
 Les lignes `TRADINGAGENTS_*` règlent TradingAgents lui-même (langue des rapports, effort de raisonnement). **Ne règle jamais `TRADINGAGENTS_TEMPERATURE`** : l'API Claude le refuse désormais.
 
@@ -277,6 +327,8 @@ Les lignes `TRADINGAGENTS_*` règlent TradingAgents lui-même (langue des rappor
 
 Le robot **ne vend jamais à découvert** : une note baissière sans position ne fait rien.
 
+**Une note ne décide jamais seule.** Elle vient d'un LLM : relancée, la même analyse peut donner une autre note (l'API Claude ne permet plus de fixer la température). Un achat exige donc l'accord d'EXAONE, qui est déterministe. Une note baissière qu'EXAONE contredit (hausse probable ≥ 55 %) est ramenée d'un cran : **Sell → vente de la moitié**, **Underweight → on garde**. Le stop reste en place dans tous les cas. Enfin, un ticker n'est analysé qu'une fois par jour : pas de seconde analyse qui pourrait contredire la première.
+
 ### EXAONE donne les niveaux et peut freiner
 
 - **Stop-loss** au quantile 10 % de la prévision (sous la zone de bruit), **objectif** au quantile 90 %.
@@ -291,7 +343,7 @@ C'est la plus petite de ces deux limites :
 
 Exemple réel (NVDA, 30/10/2026, compte de 100 000 $) : note Buy, prix 204,64 $, stop 192,31 $, objectif 219,92 $, ratio 1,24 → **48 actions ≈ 9 823 $**.
 
-### Les 8 garde-fous
+### Les 9 garde-fous
 
 1. Compte test uniquement (`MODE=paper`).
 2. Arrêt d'urgence désactivé.
@@ -301,12 +353,26 @@ Exemple réel (NVDA, 30/10/2026, compte de 100 000 $) : note Buy, prix 204,64 $,
 6. Ligne ≤ `MAX_POSITION_PCT` du capital, achats en attente compris.
 7. Cash suffisant, moins les achats déjà en attente. Le robot **n'utilise jamais l'effet de levier**, même si Alpaca propose 4 fois le capital.
 8. Stop-loss défini, strictement entre 0 et le prix.
+9. Corrélation avec le portefeuille ≤ `CORRELATION_MAX` : coefficient de Pearson des rendements journaliers sur 60 séances, face à chaque position détenue ou achat en attente. Deux lignes qui bougent ensemble (BTC et ETH : 0,89) sont un seul pari, deux fois plus gros. Si les données manquent, ce contrôle ne bloque pas : les 8 autres restent.
 
 Les ventes ne passent que par les contrôles 1 à 3, puisqu'elles réduisent toujours le risque.
 
 D'autres sécurités sont dans le code :
 - **Un seul passage à la fois** sur le PC (verrou), et **pas de double analyse** d'un ticker le même jour : un ticker analysé avec le bouton n'est pas repayé au passage automatique.
 - **Prix d'entrée en direct** (Alpaca) : stop et objectif EXAONE sont recalés sur le prix réel, au lieu de la clôture de la veille.
+
+### La gestion des positions, à chaque réveil
+
+Toutes les 30 minutes, avant toute analyse et gratuitement, le robot recopie les ordres Alpaca (stops et objectifs touchés), puis passe ses positions en revue :
+
+- **Contrôle du stop** (toujours, à toute heure) : chaque position doit avoir un ordre stop ouvert chez Alpaca. S'il manque (refusé, annulé à la main, passage interrompu), il est reposé au dernier niveau connu et une notification part. Sans niveau connu sous le prix, c'est l'alerte urgente « position sans stop ».
+
+Puis, actions bourse ouverte seulement, crypto à toute heure :
+
+- **Sortie à l'horizon** (`SORTIE_HORIZON`) : la prévision EXAONE porte sur `FORECAST_HORIZON` jours. Passé ce délai sans que le stop ni l'objectif soit touché, la thèse est échue : la position est vendue. Jours de bourse pour les actions, jours calendaires pour la crypto.
+- **Stop suiveur** (`STOP_SUIVEUR`) : dès que le gain atteint 1 R (le risque pris à l'achat, entre le prix d'entrée et le stop initial), le stop suit le prix à 1 R de distance, jamais sous le prix d'entrée. Il ne redescend jamais, même après une note Underweight ou un renfort. Il n'est déplacé que s'il monte d'au moins un quart de R (et 0,2 % du prix) : pas un ordre modifié, ni une notification, toutes les 30 minutes. L'ordre est modifié en place chez Alpaca ; s'il est refusé, la protection est reposée (stop + objectif), et l'ancien stop est remis si tout échoue.
+
+Chaque vente ou stop relevé passe par les garde-fous, apparaît dans le fil du robot et dans le journal des décisions (action `AJUSTEMENT` pour un stop relevé). Une position vendue ainsi n'est pas réanalysée ce jour-là.
 
 ### Comment les ordres partent chez Alpaca
 
@@ -328,16 +394,46 @@ D'autres sécurités sont dans le code :
 - en dehors de sa fenêtre, il s'arrête aussitôt, sans rien consommer ;
 - les changements d'heure et les jours fériés sont gérés automatiquement grâce à l'horloge Alpaca.
 
-**Conditions :** le PC doit être **allumé ou en veille** (la tâche peut le réveiller) et ta **session Windows ouverte**. S'il est éteint pendant la fenêtre, le passage du jour est sauté. Les stops et objectifs des actions restent quand même actifs chez Alpaca.
+**Conditions :** le PC doit être **allumé** (ou en veille avec les minuteries de réveil autorisées) et ta **session Windows ouverte**, sauf avec `-SansSession`. S'il est éteint pendant la fenêtre, le passage du jour est sauté. Les stops et objectifs des actions restent quand même actifs chez Alpaca.
 
 | Pour… | Faire |
 |---|---|
 | Installer | `powershell -ExecutionPolicy Bypass -File .\planificateur.ps1` |
 | Vérifier | Menu Démarrer → « Planificateur de tâches » → Bibliothèque → « Robot Trading EXAONE » |
 | Suspendre | `ARRET_URGENCE=true` dans `.env` (le plus simple) |
+| Tourner sans session ouverte | Dans un PowerShell **ouvert en administrateur** : `powershell -ExecutionPolicy Bypass -File .\planificateur.ps1 -SansSession` |
 | Supprimer | `powershell -ExecutionPolicy Bypass -File .\planificateur.ps1 -Supprimer` |
 
-Ce que fait chaque déclenchement est noté dans `resultats\logs\planificateur.log`.
+Ce que fait chaque déclenchement est noté dans `resultats\logs\planificateur.log`. Un lancement raté est retenté 3 fois, à 5 minutes d'intervalle.
+
+**`-SansSession`** : après un redémarrage (Windows Update, coupure de courant), la tâche normale attend que tu ouvres ta session. Avec `-SansSession`, elle tourne dès que Windows a démarré, sans enregistrer ton mot de passe (ouverture de session « S4U »).
+
+### Santé et alertes
+
+La pastille **Santé** en haut du tableau de bord résume les points de contrôle (vert, orange, rouge) ; un clic les détaille :
+
+| Point | Ce qui est vérifié |
+|---|---|
+| Réveils du robot | Un réveil toutes les 30 min. Rouge si aucun depuis 70 min, ou si un passage commencé ne s'est jamais terminé |
+| Dernier réveil | Les erreurs écrites dans le log pendant le dernier réveil |
+| Après un redémarrage | La tâche tourne-t-elle sans session ouverte (`-SansSession`) |
+| Mise en veille | Rouge si le PC s'endort et que les minuteries de réveil sont désactivées : le robot ne se réveillerait pas |
+| Notifications, surveillance externe | `NTFY_TOPIC` et `HEALTHCHECK_URL` remplis dans `.env` |
+
+**Notifications (`NTFY_TOPIC`)**, sur le téléphone avec l'application gratuite ntfy :
+
+| Événement | Priorité |
+|---|---|
+| Position **sans stop** (stop refusé après un achat, vente ou annulation en échec sans stop reposé) ; rappel toutes les 2 h tant que ça dure | urgente |
+| Stop manquant chez Alpaca, reposé par le robot | haute |
+| Erreur ou plantage pendant un réveil (une même erreur n'est rappelée qu'au bout de 6 h) | haute |
+| Robot actif mais muet depuis 70 min (envoyée par le tableau de bord, s'il est ouvert) | haute |
+| Ordre envoyé, vente à l'horizon, stop ou objectif touché | normale |
+| Stop suiveur relevé | basse (sans son) |
+
+**Surveillance externe (`HEALTHCHECK_URL`)** : le robot appelle cette adresse à chaque réveil (ou `/fail` en cas d'erreur). Si les appels cessent, c'est le service (healthchecks.io, gratuit) qui envoie l'alerte, par e-mail ou sur le téléphone. C'est la seule alerte qui fonctionne quand le PC est éteint, sans courant ou sans internet.
+
+Ce qu'aucun réglage logiciel ne couvre : un PC éteint ne gère plus les positions (sorties à l'horizon, stops suiveurs). Les stops et objectifs déjà posés chez Alpaca restent actifs. Pour un fonctionnement continu, il faut une machine allumée en permanence (serveur ou VPS).
 
 ---
 
@@ -346,7 +442,9 @@ Ce que fait chaque déclenchement est noté dans `resultats\logs\planificateur.l
 | Poste | Coût |
 |---|---|
 | Une analyse (variante économique) | ≈ 0,22 $, mesuré sur de vrais runs (≈ 150 000 tokens Haiku et 18 000 tokens Opus) |
-| 5 tickers chaque jour de bourse, plus la crypto le week-end | ≈ 1,10 $ par jour, soit ≈ 25 $ par mois |
+| Avec le filtre : 3 candidats + les positions détenues par passage | ≈ 0,66 $ par passage sans position, plus 0,22 $ par position détenue |
+| Sans filtre : 5 tickers chaque jour de bourse, plus la crypto le week-end | ≈ 1,10 $ par jour, soit ≈ 25 $ par mois |
+| Le crible EXAONE (≈ 120 tickers, ≈ 1 min) | gratuit (ton PC) |
 | Variante équilibrée (Sonnet + Opus) | à mesurer, plusieurs fois plus cher |
 | EXAONE Forecast, Alpaca Paper, FRED | gratuits |
 
@@ -373,7 +471,8 @@ Le tableau de bord affiche le coût réel du mois et le total. Conseil : fixe un
 | Note `REVIEW (erreur : …)` dans le journal | L'analyse a échoué pour ce ticker (réseau, Yahoo indisponible…). Le robot n'a rien fait et a continué avec les autres. Le détail est dans `resultats\logs\<date>.log`. |
 | `Vendor 'yfinance' unavailable … JSONDecodeError` | Yahoo Finance a répondu de travers sur un appel. TradingAgents réessaie ou passe à une autre source. Sans gravité si l'analyse se termine. |
 | `You are sending unauthenticated requests to the HF Hub` | Simple avertissement au téléchargement d'EXAONE. Sans gravité. |
-| Le robot ne s'est pas lancé aujourd'hui | PC éteint pendant la fenêtre, session fermée, ou `ARRET_URGENCE=true`. Regarde `resultats\logs\planificateur.log`. |
+| Le robot ne s'est pas lancé aujourd'hui | PC éteint pendant la fenêtre, session fermée, ou `ARRET_URGENCE=true`. Regarde la pastille **Santé** et `resultats\logs\planificateur.log`. |
+| Pastille Santé rouge « aucun réveil depuis… » | La tâche planifiée ne tourne plus : ouvre le Planificateur de tâches, regarde le « Résultat de la dernière exécution », puis `resultats\logs\planificateur.log` |
 | Je veux relancer un passage déjà fait aujourd'hui | `robot.robot_du_jour --forcer`, ou supprime le fichier `resultats\etat\dernier_passage_actions.txt` |
 | Réinstaller les dépendances | `powershell -ExecutionPolicy Bypass -File .\installer.ps1` |
 
@@ -396,10 +495,11 @@ Trading\
 │   ├── config.py            lecture des réglages du .env
 │   ├── analyse.py           fait noter un ticker par TradingAgents, mesure le coût
 │   ├── risque.py            note + prévision → ordre chiffré
-│   ├── garde_fous.py        les 8 contrôles avant tout envoi
+│   ├── garde_fous.py        les contrôles avant tout envoi (le 9e, la corrélation, est dans correlation.py)
 │   ├── execution.py         envoi des ordres à Alpaca (bracket, stop crypto, ventes)
 │   ├── compte.py            lecture du compte Alpaca Paper (positions, achats en attente, bourse ouverte)
-│   ├── marche.py            prix en direct chez Alpaca
+│   ├── marche.py            prix en direct chez Alpaca (IEX croisé avec le SIP différé de 15 min)
+│   ├── sante.py             battement de cœur, notifications ntfy, surveillance externe, diagnostic du PC
 │   ├── db.py                base SQLite : historique, synchro Alpaca, statistiques
 │   ├── journal.py           écrit chaque décision dans la base (et en copie dans journal.jsonl)
 │   ├── robot_du_jour.py     le passage quotidien complet
